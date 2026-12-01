@@ -1,4 +1,4 @@
-﻿#include "GodotPrepareRenderResources.h"
+#include "GodotPrepareRenderResources.h"
 #include "CesiumGltf/ImageAsset.h"
 #include "CesiumGltfReader/ImageDecoder.h"
 #include "Models/Cesium3DTile.h"
@@ -72,57 +72,10 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 			return;
 		}
 
-		const CesiumGltf::Node &rootNode = movedModel->nodes[0];
-
-		const std::vector<double> &translationArray = rootNode.translation;
-		const std::vector<double> &rotationArray = rootNode.rotation;
-		const std::vector<double> &scaleArray = rootNode.scale;
-
-		Transform3D gdTransform = Transform3D(Basis(), Vector3());
-		gdTransform.scale(Vector3(1, 1, 1));
-		instance->set_transform(gdTransform);
-
-		// glTF scale is optional - default to 1,1,1 if not present
-		Vector3 scale(1.0f, 1.0f, 1.0f);
-		if (scaleArray.size() >= 3) {
-			scale.x = scaleArray[0];
-			scale.y = scaleArray[1];
-			scale.z = scaleArray[2];
-		}
-
-		const glm::dmat4 transformationMat = CesiumMathUtils::array_to_dmat4(rootNode.matrix);
-
-		glm::dvec3 glmPos;
-		glm::dquat glmRot;
-		// Applies for tilesets that 
-		constexpr int32_t worldTerrainId = 1;
-		constexpr int32_t osmBuildingsId = 96188;
-
-		constexpr int32_t translationColumnIndex = 3;
-		glmPos = transformationMat[translationColumnIndex];
-		glmRot = glm::quat_cast(transformationMat);
-
-		Vector3 translation;
-		Quaternion rotation = CesiumMathUtils::from_glm_quat(glmRot);
-		CesiumGeoreference* geoReferenceNode = nullptr;
-
-		if (this->m_tileset->is_georeferenced(&geoReferenceNode)) {
-			real_t scaleFactor = geoReferenceNode->get_scale_factor();
-			instance->set_scale({ scaleFactor, scaleFactor, scaleFactor });
-			translation *= scaleFactor;
-		}
-
-		// Avoid adding as child in the worker thread
+		// Placement (full tile transform) is computed on the main thread in
+		// prepareInMainThread, once the tile's transform is final.
 		instance->set_tileset_no_reparent(this->m_tileset);
 
-		// Save this for use later
-		instance->set_original_position(glmPos);
-
-		Vector3 eulerAngles = rotation.get_euler();
-
-		translation = CesiumMathUtils::from_glm_vec3(glmPos);
-		instance->set_position(translation);
-		instance->set_rotation(eulerAngles);
 		if (this->m_tileset->get_create_physics_meshes()) {
 			instance->generate_tile_collision();
 		}
@@ -156,16 +109,30 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	}
 
 	const CesiumGltf::Model& model = pRenderContent->getModel();
-	// Apply the transform if any
 	Cesium3DTile* instance = reinterpret_cast<Cesium3DTile*>(pLoadThreadResult);
 
+	// engine <- ECEF <- tile <- RTC center <- glTF up axis <- glTF root node
 	glm::dmat4 tileTransform = tile.getTransform();
 	tileTransform = CesiumGDModelLoader::apply_rtc_center(model, tileTransform);
 	tileTransform = CesiumGDModelLoader::apply_gltf_up_axis_transform(model, tileTransform);
-	// Then apply the z up
-	glm::dvec3 position = glm::dvec3(CesiumMathUtils::ecef_to_engine(tileTransform[3]));
-	instance->set_original_position(instance->get_original_position() + position);
-	return pLoadThreadResult;
+	const glm::dmat4 fullTransform =
+			CesiumMathUtils::ecef_to_engine_matrix() * tileTransform * CesiumMathUtils::gltf_root_node_transform(model);
+
+	// Rotation/scale goes on the node (single precision is fine there), the
+	// translation is kept in double and applied relative to the origin.
+	Basis basis(
+			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[0])),
+			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[1])),
+			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[2])));
+	// Basis(x, y, z) takes the axes (columns), matching glm's column vectors
+
+	CesiumGeoreference* geoReferenceNode = nullptr;
+	if (this->m_tileset->is_georeferenced(&geoReferenceNode)) {
+		basis.scale(Vector3(1, 1, 1) * geoReferenceNode->get_scale_factor());
+	}
+	instance->set_basis(basis);
+	instance->set_original_position(glm::dvec3(fullTransform[3]));
+		return pLoadThreadResult;
 }
 
 void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void* pMainThreadResult) noexcept

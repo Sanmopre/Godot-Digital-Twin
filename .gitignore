@@ -45,3 +45,7 @@ godot3dtiles/**/*.import
 *.vcxproj
 *.vcxproj.filters
 *.dblite
+
+# Local Python env with build tools (scons, cmake, ninja, pkgconf)
+.venv/
+.sconsign*.dblite

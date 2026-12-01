@@ -20,18 +20,19 @@ As of now the plugin is available for Windows, Linux, and **macOS (Apple Silicon
 
 ## Prerequisites
 
-- **C++ 20**
-- **CMake 3.1+ and less than 4.0 due to compatibility issues**
-- **Python 3.8+** (with pip or uv)
-- **SCons** (`pip install scons` or `uvx scons`)
+- **Godot 4.7+** (the extension is built against the Godot 4.7 API)
+- **C++ 20** compiler
+  - **Windows:** Visual Studio 2022 or 2026 with the "Desktop development with C++" workload, Windows 10/11 64-bit
+  - **Linux:** GCC/Clang, `libcurl4-openssl-dev`, x86_64
+- **Python 3.8+**
 - **Git**
-- **Godot 4.1+** (with GDExtension support)
-- **Linux specific**
-  - **libcurl4-openssl-dev**
-  - **x86 architecture**
-- **Windows specific:**
-  - **Visual Studio 2022** with C++ desktop development workload (If you plan on contributing or developing)
-  - **Windows 10/11** (64-bit)
+- **SCons, CMake and pkgconf.** The simplest way to get matching versions is a local virtual environment:
+  ```bash
+  python -m venv .venv
+  .venv/Scripts/pip install scons cmake ninja pkgconf    # Windows
+  .venv/bin/pip install scons cmake ninja pkgconf        # Linux / macOS
+  ```
+  CMake 4.2+ is required to build with Visual Studio 2026. `pkgconf` works around vcpkg trying to download `pkg-config` from MSYS2 mirrors that no longer host it.
 
 ## Installation (as GDExtension)
 
@@ -41,28 +42,40 @@ git clone https://github.com/Battle-Road/3D-Tiles-For-Godot.git
 cd 3D-Tiles-For-Godot
 ```
 
-If you would like to build the binaries and you don't plan on modifying the underlying C++ code with any editor use the following command
-```
-scons arch=x64 compileTarget=extension target=template_release production=yes
+### 2. Build
+Run SCons from the virtual environment. The first build clones godot-cpp and cesium-native and builds cesium-native together with all of its vcpkg dependencies, which takes a while. Later builds skip that step automatically; pass `buildCesium=yes` to force a rebuild.
+
+```bash
+# Debug build (used by the editor and by debug exports)
+.venv/Scripts/scons arch=x86_64 target=template_debug
+# Release build (used by release exports)
+.venv/Scripts/scons arch=x86_64 target=template_release production=yes
 ```
 
-Otherwise, to get a `compile_commands.json` file to use with an IDE or Text Editor, run
-```
-scons compiledb=yes arch=x64 compileTarget=extension debug_symbols=yes
-```
+Add `compiledb=yes` to generate a `compile_commands.json` for your IDE.
 
 #### Build Flags Explained:
 
-* `compiledb=yes`: Generate IDE-friendly compilation database (optional)
+* `target=template_debug|template_release`: which Godot build the library is for. Build both if you export release builds.
+* `api_version=4.7`: the Godot API to compile against (default `4.7`). The library loads in that version and newer.
+* `buildCesium=yes|no`: force or skip the cesium-native build (default: build only if it is missing).
+* `precision=double`: double precision build (see below).
+* `compiledb=yes`: generate an IDE-friendly compilation database.
 
-* `arch=x64`: 64-bit architecture, will be used as build architecture for all subsequent libraries 
+**The binaries are written to `godot3dtiles/addons/cesium_godot/lib/`**, for example `Godot3DTiles.windows.template_debug.x86_64.dll`.
 
-* `compileTarget=extension`: Build as GDExtension
+### 3. Run the test project
+`test_project/` is a ready-to-run Godot 4.7 project that loads a small **local** tileset from `res://`:
 
-* `debug_symbols=yes`: Include debug information (use no for release)
+```bash
+cd test_project
+python link_addon.py      # links ../godot3dtiles/addons/cesium_godot into the project (once)
+godot --path .            # or open test_project/project.godot in the editor
+# Headless smoke test (exit code 0 = tiles loaded and visible):
+godot --headless --path . --script res://tests/smoke_local_tileset.gd
+```
 
-**The build binaries will be at `godot3dtiles/bin/Godot3DTiles.windows.template_debug.x86_64.dll` for Windows, `godot3dtiles/bin/libGodot3DTiles.linux.template_debug.x86_64.so`**
-
+See [`test_project/README.md`](test_project/README.md) for details.
 
 ## Double precision builds
 The plugin supports double precision mode for more accurate true origin navigation.
@@ -78,7 +91,7 @@ The plugin supports double precision mode for more accurate true origin navigati
 ## Setting Up a Project
 ### Create New Godot Project
 
-* Use Godot 4.1 or newer
+* Use Godot 4.7 or newer
 
 * Choose "Forward+" renderer in project settings
 
@@ -164,3 +177,16 @@ You should also see the tilesets and CesiumGeoreference have been added automati
 **Hit the Play button**
 Tiles should start loading in now!
 
+
+### Loading a local tileset
+
+Tilesets don't have to come from Cesium ion or a web server. Set the `Cesium3DTileset`'s **Data Source** to *From Url* and point **Url** at a `tileset.json` on disk:
+
+| Url | Notes |
+|---|---|
+| `res://tilesets/my_city/tileset.json` | Shipped with the project; also works in exported games (read from the `.pck`) |
+| `user://my_city/tileset.json` | Downloaded or generated at runtime |
+| `C:/data/my_city/tileset.json`, `/home/me/my_city/tileset.json` | Absolute paths |
+| `file:///C:/data/my_city/tileset.json` | `file://` URLs |
+
+Relative URIs inside the tileset are resolved against the `tileset.json` location, and local reads bypass the network cache. See [`test_project/`](test_project/README.md) for a working example.

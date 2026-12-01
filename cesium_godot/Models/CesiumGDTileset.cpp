@@ -62,6 +62,7 @@ using namespace godot;
 #include "SimpleTaskProcessor.h"
 #include "../Utils/CesiumMathUtils.h"
 #include "../Implementations/NetworkAssetAccessor.h"
+#include "../Implementations/GodotFileAssetAccessor.h"
 #include "../Implementations/GodotPrepareRenderResources.h"
 #include "Cesium3DTilesContent/registerAllTileContentTypes.h"
 #include "../Utils/CesiumVariantHash.h"
@@ -485,9 +486,14 @@ void Cesium3DTileset::load_tileset()
 	}
 	//Else this is coming from a URL
 	else {
+		// Accept res://, user://, absolute paths and file:// as well as http(s)
+		const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
+		if (url.is_empty()) {
+			ERR_PRINT("[3D Tiles] Cesium3DTileset has data_source = From Url but no url set");
+		}
 		this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
 			this->create_tileset_externals(),
-			this->m_url.utf8().get_data(),
+			url.utf8().get_data(),
 			options
 		);
 	}
@@ -518,8 +524,10 @@ Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externa
 	auto cache = std::make_shared<CesiumAsync::SqliteCache>(spdlog::default_logger(), globalCachePath.utf8().get_data(), maxItems);
 	auto simpleAccessor = std::make_shared<NetworkAssetAccessor>();
 	auto cachedAccessor = std::make_shared<CesiumAsync::CachingAssetAccessor>(spdlog::default_logger(), simpleAccessor, cache, requestsPerCachePrune);
+	// Local files (res://, user://, file://) bypass the network and the cache
+	auto localOrNetworkAccessor = std::make_shared<GodotFileAssetAccessor>(cachedAccessor);
 	auto gunzipAccessor = std::make_shared<CesiumAsync::GunzipAssetAccessor>(
-		cachedAccessor
+		localOrNetworkAccessor
 	);
 	
 	auto taskProcessor = std::make_shared<SimpleTaskProcessor>();

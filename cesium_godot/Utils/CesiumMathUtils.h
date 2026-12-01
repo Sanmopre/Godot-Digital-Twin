@@ -24,6 +24,8 @@ using namespace godot;
 #include <glm/detail/type_quat.hpp>
 #include <glm/detail/type_mat3x3.hpp>
 #include <glm/fwd.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include "CesiumGltf/Model.h"
 #include <array>
 #include <vector>
 
@@ -153,12 +155,53 @@ public:
 		return trs * glm::dvec4(vec, 1.0);
 	}
 	
+	/// @brief Rotation from ECEF (Z-up) into engine space (Y-up). Same as ecef_to_engine() for points.
+	static inline glm::dmat4 ecef_to_engine_matrix() {
+		return glm::rotate(glm::dmat4(1.0), glm::radians(-90.0), glm::dvec3(1.0, 0.0, 0.0));
+	}
+
+	/// @brief Local transform of the first root node of the glTF (matrix or TRS form)
+	static inline glm::dmat4 gltf_root_node_transform(const CesiumGltf::Model& model) {
+		if (model.nodes.empty()) {
+			return glm::dmat4(1.0);
+		}
+		int32_t nodeIndex = 0;
+		if (!model.scenes.empty()) {
+			const int32_t sceneIndex = model.scene >= 0 && model.scene < static_cast<int32_t>(model.scenes.size()) ? model.scene : 0;
+			const std::vector<int32_t>& roots = model.scenes[sceneIndex].nodes;
+			if (!roots.empty() && roots[0] >= 0 && roots[0] < static_cast<int32_t>(model.nodes.size())) {
+				nodeIndex = roots[0];
+			}
+		}
+		const CesiumGltf::Node& node = model.nodes[nodeIndex];
+		if (node.matrix.size() == 16) {
+			glm::dmat4 m = array_to_dmat4(node.matrix);
+			if (m != glm::dmat4(1.0)) {
+				return m;
+			}
+		}
+		glm::dmat4 t(1.0);
+		if (node.translation.size() == 3) {
+			t = glm::translate(t, glm::dvec3(node.translation[0], node.translation[1], node.translation[2]));
+		}
+		if (node.rotation.size() == 4) {
+			// glTF stores quaternions as x, y, z, w; glm::dquat takes w, x, y, z
+			t *= glm::mat4_cast(glm::dquat(node.rotation[3], node.rotation[0], node.rotation[1], node.rotation[2]));
+		}
+		if (node.scale.size() == 3) {
+			t = glm::scale(t, glm::dvec3(node.scale[0], node.scale[1], node.scale[2]));
+		}
+		return t;
+	}
+
 	static inline glm::dmat4 array_to_dmat4(const std::vector<double>& vec) {
 		if (vec.size() != 16) {
 			ERR_PRINT("Array must have exactly 16 elements to convert it to a matrix, # of elements found : " + itos(vec.size()));
+			return glm::dmat4(1.0);
 		}
 
-		glm::mat4 mat;
+		// Must be double precision: tile translations are ECEF-sized (~6.4e6 m)
+		glm::dmat4 mat;
 		for (int32_t i = 0; i < 4; ++i) {
 			for (int32_t j = 0; j < 4; ++j) {
 				mat[i][j] = vec[i * 4 + j];
@@ -183,7 +226,8 @@ public:
 	}
 	
 	static inline glm::dquat to_glm_dquat(const Quaternion& q) {
-		return glm::dquat(q.x, q.y, q.z, q.w);
+		// glm::dquat's constructor takes (w, x, y, z)
+		return glm::dquat(q.w, q.x, q.y, q.z);
 	}
 
 };

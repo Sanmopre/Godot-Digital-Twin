@@ -26,6 +26,13 @@ cesium_build_utils.compile_native(ARGUMENTS)
 if sys.platform == cesium_build_utils.PLATFORM_MACOS:
     cesium_build_utils.build_litehtml()
 
+# Godot API version the bindings are generated for. godot-cpp ships the API
+# JSON for every supported version; a GDExtension built for version X loads in
+# Godot X and newer. Override with api_version=4.x, or pass
+# custom_api_file=path/to/extension_api.json (dumped with
+# `godot --headless --dump-extension-api`) to target an exact engine build.
+api_version = ARGUMENTS.get("api_version", cesium_build_utils.DEFAULT_GODOT_API_VERSION)
+Export("api_version")
 env = SConscript("godot-cpp/SConstruct")
 cesium_build_utils.generate_precision_symbols(ARGUMENTS, env)
 env.Append(CXXFLAGS=cesium_build_utils.get_compile_flags())

@@ -1,0 +1,6 @@
+# Godot
+.godot/
+*.tmp
+
+# The addon is linked in from ../godot3dtiles/addons/cesium_godot (see link_addon.py)
+addons/cesium_godot

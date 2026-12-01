@@ -3,12 +3,16 @@
 
 entry_symbol = "test_cesium_init"
 
-compatibility_minimum = 4.2
+# Built against the Godot 4.7 extension API (godot-cpp api_version=4.7, see SConstruct.py).
+compatibility_minimum = "4.7"
+# Hot reload stays off for now: the extension keeps static singletons and
+# worker threads that do not survive a library reload yet (see planning.md 4.1).
+reloadable = false
 
 [libraries]
-windows.debug.x86_64 = "res://addons/cesium_godot/lib/Godot3DTiles.windows.template_release.x86_64.dll"
+windows.debug.x86_64 = "res://addons/cesium_godot/lib/Godot3DTiles.windows.template_debug.x86_64.dll"
 windows.release.x86_64 = "res://addons/cesium_godot/lib/Godot3DTiles.windows.template_release.x86_64.dll"
-linux.debug.x86_64 = "res://addons/cesium_godot/lib/libGodot3DTiles.linux.template_release.x86_64.so"
+linux.debug.x86_64 = "res://addons/cesium_godot/lib/libGodot3DTiles.linux.template_debug.x86_64.so"
 linux.release.x86_64 = "res://addons/cesium_godot/lib/libGodot3DTiles.linux.template_release.x86_64.so"
 macos.debug.arm64 = "res://addons/cesium_godot/lib/libGodot3DTiles.macos.template_debug.arm64.dylib"
 macos.release.arm64 = "res://addons/cesium_godot/lib/libGodot3DTiles.macos.template_release.arm64.dylib"

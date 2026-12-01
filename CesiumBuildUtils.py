@@ -34,6 +34,9 @@ RELEASE_CONFIG = "Release"
 
 ezvcpkgFoundPath: str = ""
 
+# Godot API the extension is compiled against (see SConstruct.py).
+DEFAULT_GODOT_API_VERSION = "4.7"
+
 
 def get_compile_flags():
     if os.name == OS_WIN:
@@ -143,8 +146,8 @@ def clone_bindings_repo_if_needed():
         BINDINGS_DIR,
         "Godot CPP Bindings",
         "https://github.com/godotengine/godot-cpp",
-        "godot-4.1.4-stable",
-        "4b0ee133274d67687b6003b8d5fdaf7b79cf4921",
+        "10.0.0-stable",
+        "507ed9d840c01a3c5b2a39af8bb4000bfac30bf5",
     )
 
 
@@ -241,22 +244,49 @@ def configure_native(argumentsDict):
     isExt = is_extension_target(argumentsDict)
     repoDirectory = CESIUM_NATIVE_DIR_EXT if isExt else CESIUM_NATIVE_DIR_MODULE
     repoDirectory = scons_to_abs_path(repoDirectory)
+    prevDir = os.getcwd()
     os.chdir(repoDirectory)
     # Assume you already have the triplet (for now)
     triplet: str = determine_triplet()
     os.environ["VCPKG_TRIPLET"] = triplet
+    if os.name == OS_WIN and "PKG_CONFIG" not in os.environ:
+        # The vcpkg revision pinned by cesium-native downloads pkg-config from
+        # MSYS2 mirrors that no longer host those package versions (404).
+        # `pip install pkgconf` provides a native pkgconf.exe we can use instead.
+        try:
+            import pkgconf  # noqa: F401
+
+            exe = os.path.join(os.path.dirname(pkgconf.__file__), ".bin", "pkgconf.exe")
+            if os.path.exists(exe):
+                os.environ["PKG_CONFIG"] = exe
+                # vcpkg scrubs the environment of port builds unless told otherwise
+                keep = os.environ.get("VCPKG_KEEP_ENV_VARS", "")
+                os.environ["VCPKG_KEEP_ENV_VARS"] = ";".join(filter(None, [keep, "PKG_CONFIG"]))
+                print(f"Using pkgconf from {exe}")
+        except ImportError:
+            print("Warning: PKG_CONFIG not set and 'pkgconf' not installed (pip install pkgconf); "
+                  "vcpkg may fail downloading pkg-config from MSYS2.")
     # Run Cmake with the /MT flag on
-    result = subprocess.run(
-        [
-            "cmake",
-            f"-DCMAKE_BUILD_TYPE={RELEASE_CONFIG}",
-            "-DCESIUM_MSVC_STATIC_RUNTIME_ENABLED=ON",
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
-            "-DGIT_LFS_SKIP_SMUDGE=1",
-            "-DVCPKG_TRIPLET=%s" % triplet,
-            ".",
-        ]
-    )
+    cmakeArgs = [
+        find_cmake(),
+        f"-DCMAKE_BUILD_TYPE={RELEASE_CONFIG}",
+        "-DCESIUM_MSVC_STATIC_RUNTIME_ENABLED=ON",
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+        "-DGIT_LFS_SKIP_SMUDGE=1",
+        "-DCESIUM_TESTS_ENABLED=OFF",
+        "-DCESIUM_ENABLE_CLANG_TIDY=OFF",
+        "-DVCPKG_TRIPLET=%s" % triplet,
+        # Overlay ports working around stale MSYS2 downloads (see the README there)
+        "-DVCPKG_OVERLAY_PORTS=%s" % scons_to_abs_path(ROOT_DIR_EXT + "/vcpkg-overlays/ports").replace("\\", "/"),
+    ]
+    if os.name == OS_WIN:
+        # Multi-config Visual Studio generator; the SCsub expects the
+        # libraries under <module>/Release. Pick the newest VS the installed
+        # CMake knows about (VS 2026 needs CMake >= 4.2).
+        cmakeArgs += ["-A", "x64"]
+    cmakeArgs.append(".")
+    result = subprocess.run(cmakeArgs)
+    os.chdir(prevDir)
 
     # We pray this works haha
     if result.returncode != 0:
@@ -281,10 +311,10 @@ def determine_triplet():
 def compile_native(argumentsDict):
     shouldBuildArg = argumentsDict.get("buildCesium", None)
     if shouldBuildArg is None:
-        shouldBuildResponse = input(
-            "Do you wanna build Cesium Native (Choose yes if it's the first install)? [y/n]"
-        )
-        shouldBuildArg = shouldBuildResponse.capitalize()[0] == "Y"
+        # Default: build only if it has not been built yet
+        shouldBuildArg = not is_native_built()
+        if not shouldBuildArg:
+            print("Cesium Native already built (pass buildCesium=yes to rebuild)")
     else:
         shouldBuildArg = (
             shouldBuildArg.upper() == "YES" or shouldBuildArg.upper() == "TRUE"
@@ -297,18 +327,12 @@ def compile_native(argumentsDict):
     configure_native(argumentsDict)
     print("Compiling Cesium Native...")
 
-    # TODO: Test if we can just do cmake --build for all platforms
-    result = None
-    if os.name == OS_WIN:
-        result = build_native_win()
-    elif sys.platform == PLATFORM_MACOS:
-        result = build_native_macos()
-    elif os.name == OS_LINUX:
-        result = build_native_linux()
-    else:
-        print(
-            "Compiling for platform %s is not yet supported!" % os.name, file=sys.stderr
-        )
+    prevDir = os.getcwd()
+    os.chdir(scons_to_abs_path(CESIUM_NATIVE_DIR_EXT))
+    result = subprocess.run(
+        [find_cmake(), "--build", ".", "--config", RELEASE_CONFIG, "--parallel"]
+    )
+    os.chdir(prevDir)
     if result.returncode != 0:
         print("Error building Cesium Native: %s" % str(result.stderr))
     print("Cleaning definitions on generated files...")
@@ -316,27 +340,17 @@ def compile_native(argumentsDict):
     print("Finished building Cesium Native!")
 
 
-def build_native_linux():
-    return subprocess.run(["cmake", "--build", "."])
+def find_cmake() -> str:
+    """Prefer the CMake from the active Python environment (pip install cmake)."""
+    candidate = shutil.which("cmake", path=os.path.dirname(sys.executable))
+    return candidate if candidate else "cmake"
 
 
-def build_native_macos():
-    return subprocess.run(["cmake", "--build", "."])
-
-
-def build_native_win():
-    # execute MSBuild
-    buildConfig: str = RELEASE_CONFIG
-    solutionName: str = "cesium-native.sln"
-    msbuildPath: str = find_ms_build()
-    if msbuildPath == "":
-        print(
-            "Could not find MSBuild.exe, make sure to have Visual Studio installed",
-            file=sys.stderr,
-        )
-        return
-    releaseConfig = "/property:Configuration=%s" % buildConfig
-    return subprocess.run([msbuildPath, solutionName, releaseConfig])
+def is_native_built() -> bool:
+    nativeDir = scons_to_abs_path(CESIUM_NATIVE_DIR_EXT)
+    libName = "Cesium3DTilesSelection.lib" if os.name == OS_WIN else "libCesium3DTilesSelection.a"
+    subDir = RELEASE_CONFIG if os.name == OS_WIN else ""
+    return os.path.exists(os.path.join(nativeDir, "Cesium3DTilesSelection", subDir, libName))
 
 
 def clean_cesium_definitions():
