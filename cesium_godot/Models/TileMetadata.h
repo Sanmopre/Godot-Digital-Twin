@@ -6,6 +6,7 @@
 #include "CesiumGltf/PropertyTypeTraits.h"
 #include "glm/detail/qualifier.hpp"
 #include "godot_cpp/classes/ref_counted.hpp"
+#include "godot_cpp/classes/ref.hpp"
 #include "godot_cpp/classes/wrapped.hpp"
 #include "godot_cpp/variant/array.hpp"
 #include "godot_cpp/variant/dictionary.hpp"
@@ -157,7 +158,8 @@ private:
 
 	template<class T>
 	Ref<CesiumPropertyInfo> make_metadata_value(const T& nativeValue) {
-		CesiumPropertyInfo* result = memnew(CesiumPropertyInfo);
+		Ref<CesiumPropertyInfo> result;
+		result.instantiate();
 		//CesiumGltf::PropertyType nativeType = nativeValue.propertyType();
 		int64_t rowCount = nativeValue.size();
 		if (rowCount == 0) {

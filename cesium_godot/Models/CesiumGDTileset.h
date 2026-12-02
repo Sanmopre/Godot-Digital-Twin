@@ -8,13 +8,12 @@
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/variant/callable.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 using namespace godot;
 #endif
 
 #include "Cesium3DTilesSelection/Tileset.h"
 
-#include "CesiumDataSource.h"
-#include "../Utils/BRThreadPool.h"
 
 namespace Cesium3DTilesSelection {
 	class Tileset;
@@ -24,8 +23,6 @@ namespace Cesium3DTilesSelection {
 
 class OpaqueTilesetOptions;
 
-
-class CesiumIonRasterOverlay;
 
 class CesiumGeoreference;
 
@@ -74,6 +71,15 @@ public:
 
 	bool get_forbid_holes() const;
 
+	void set_enable_frustum_culling(bool enable);
+	bool get_enable_frustum_culling() const;
+
+	void set_enable_fog_culling(bool enable);
+	bool get_enable_fog_culling() const;
+
+	void set_maximum_cached_megabytes(int64_t megabytes);
+	int64_t get_maximum_cached_megabytes() const;
+
 	void set_url(const String& url);
 
 	const String& get_url() const;
@@ -82,17 +88,14 @@ public:
 
 	bool get_generate_missing_normals_smooth() const;
 
-	int get_data_source() const;
-
-	void set_data_source(int data_source);
-
-	void set_ion_asset_id(int64_t id);
-
-	int64_t get_ion_asset_id() const;
 	
 	void set_create_physics_meshes(bool shouldCreate);
 
 	bool get_create_physics_meshes() const;
+
+	void set_ignore_khr_materials_unlit(bool ignore);
+
+	bool get_ignore_khr_materials_unlit() const;
 
 	bool get_show_hierarchy() const;
 
@@ -106,13 +109,12 @@ public:
 	
 	bool is_initial_loading_finished() const;
 
-	void add_overlay(CesiumIonRasterOverlay* overlay);
 
 	void free_tile(Cesium3DTile* tileInstance, uint64_t tileHash);
 	
 	bool is_georeferenced(CesiumGeoreference** outRef) const;
 
-	void move_origin(const glm::dvec3& enginePos);
+	void move_origin(const glm::dvec3& ecefOrigin);
 
 	void set_for_each_tile_func(const Callable& onTileFunc);
 
@@ -120,7 +122,7 @@ public:
 	
 	void _enter_tree() override;
 
-	void _ready() override;
+	PackedStringArray _get_configuration_warnings() const override;
 
 private:
 
@@ -142,7 +144,6 @@ private:
 
 	void register_tile(Cesium3DTile *instance, size_t hash);
 
-	uint32_t update_property_usage_flags(const PropertyInfo& property) const;
 	
 	std::unique_ptr<Cesium3DTilesSelection::Tileset> m_activeTileset = nullptr;
 
@@ -151,30 +152,24 @@ private:
 
 	bool m_createPhysicsMeshes = true;
 
+	bool m_ignoreKhrMaterialsUnlit = false;
+
 	String m_url{};
 
-	int64_t m_cesiumIonAssetId = 0;
 
 	bool m_initialLoadingFinished;
 
-	bool m_showHierarchy;
+	bool m_showHierarchy = false;
 
-	CesiumDataSource m_selectedDataSource = CesiumDataSource::FromCesiumIon;
 
 	CesiumGeoreference* m_georeference = nullptr;
 
-	BRThreadPool m_signalingThreadPool;
 
 	Callable m_debugVolumesFunction;
 
 	Callable m_forEachTileFunction;
 protected:
 	static void _bind_methods();
-
-	void _get_property_list(List<PropertyInfo>* properties) const;
-
-	bool _set(const StringName& p_name, const Variant& p_property);
-	bool _get(const StringName& p_name, Variant& r_property) const;
 };
 
 #endif

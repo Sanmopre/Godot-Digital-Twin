@@ -28,6 +28,15 @@ public:
 		TrueOrigin
 	};
 
+	/// @brief Orientation of engine space.
+	enum class FrameType {
+		/// Engine axes are East / Up / South at the origin, so Godot's Y-up
+		/// features (sky, fog, gravity) are level. Re-oriented on every origin move.
+		LocalHorizontal,
+		/// Legacy: ECEF rotated -90 degrees about X (engine +Y = Earth's axis).
+		EarthFixed
+	};
+
 	Transform3D get_tx_engine_to_ecef() const;
 
 	Transform3D get_tx_ecef_to_engine() const;
@@ -55,6 +64,22 @@ public:
 	OriginType get_origin_type_raw() const;
 
 	void set_origin_type(int type);
+
+	int get_frame_type() const;
+
+	void set_frame_type(int type);
+
+	/// @brief Moves the origin in one call (tiles are re-placed once). Doubles, so GDScript keeps precision.
+	void set_origin_ecef(double x, double y, double z);
+
+	/// @brief Same, from geodetic degrees and metres above the WGS84 ellipsoid.
+	void set_origin_lla(double latitudeDeg, double longitudeDeg, double height);
+
+	/// @brief The rotation ECEF -> engine (also the basis of this node's global transform).
+	Basis get_ecef_to_engine_basis() const;
+
+	/// @brief Rebuilds this node's transform from the frame type and the current origin.
+	void update_frame();
 
 	double get_ecef_x() const;
 
@@ -124,6 +149,8 @@ private:
 	std::vector<Cesium3DTileset*> m_trackedTilesets;
 	
 	OriginType m_originType = OriginType::CartographicOrigin;
+
+	FrameType m_frameType = FrameType::LocalHorizontal;
 	
 protected:
 	static void _bind_methods();

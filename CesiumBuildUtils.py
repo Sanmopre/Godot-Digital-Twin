@@ -57,12 +57,6 @@ def is_extension_target(argsDict) -> bool:
     return get_compile_target_definition(argsDict) == CESIUM_EXT_DEF
 
 
-def get_curl_lib_name() -> str:
-    if os.name == OS_WIN:
-        return "libcurl"
-    return "curl"
-
-
 def generate_precision_symbols(argsDict, env):
     print("Generating double precision compile symbols")
     desiredPrecision = argsDict.get("precision")
@@ -73,7 +67,7 @@ def generate_precision_symbols(argsDict, env):
 def get_compile_target_definition(argsDict) -> str:
     # Get the format (default is extension)
     global currentRootDir
-    compileTarget = argsDict.get("compileTarget", CESIUM_EXT_DEF)
+    compileTarget = argsDict.get("compileTarget", "extension")
     if compileTarget == "module":
         print("[CESIUM] - Compiling Cesium For Godot as an engine module...")
         currentRootDir = ROOT_DIR_MODULE
@@ -151,75 +145,6 @@ def clone_bindings_repo_if_needed():
     )
 
 
-def clone_lite_html_if_needed():
-    # clone_repo_if_needed(ROOT_DIR_EXT + "/third_party/lite-html", "Lite HTML",
-    #                      "https://github.com/litehtml/litehtml.git", "v0.9", "6ca1ab0419e770e6d35a1ef690238773a1dafcee")
-    pass
-
-
-def build_litehtml(arch="arm64"):
-    """Build litehtml from source for the given architecture."""
-    third_party_dir = scons_to_abs_path(ROOT_DIR_EXT + "/third_party")
-    source_dir = os.path.join(third_party_dir, "litehtml-src")
-    output_dir = os.path.join(third_party_dir, "litehtml", "macos")
-
-    # Check if already built
-    if os.path.exists(os.path.join(output_dir, "liblitehtml.a")):
-        print("litehtml already built for macOS, skipping...")
-        return
-
-    if not os.path.exists(source_dir):
-        print("litehtml source not found at %s" % source_dir, file=sys.stderr)
-        return
-
-    print("Building litehtml from source for macOS...")
-
-    build_dir = os.path.join(source_dir, "build-macos")
-    os.makedirs(build_dir, exist_ok=True)
-    os.makedirs(output_dir, exist_ok=True)
-
-    prev_dir = os.getcwd()
-    os.chdir(build_dir)
-
-    # Configure with CMake
-    result = subprocess.run([
-        "cmake",
-        "-DCMAKE_BUILD_TYPE=Release",
-        f"-DCMAKE_OSX_ARCHITECTURES={arch}",
-        "-DLITEHTML_BUILD_TESTING=OFF",
-        ".."
-    ])
-
-    if result.returncode != 0:
-        print("Failed to configure litehtml", file=sys.stderr)
-        os.chdir(prev_dir)
-        return
-
-    # Build
-    result = subprocess.run(["cmake", "--build", ".", "--config", "Release"])
-
-    if result.returncode != 0:
-        print("Failed to build litehtml", file=sys.stderr)
-        os.chdir(prev_dir)
-        return
-
-    # Copy output libraries
-    for lib in ["liblitehtml.a", "libgumbo.a"]:
-        src = os.path.join(build_dir, lib)
-        if not os.path.exists(src):
-            # Try in subdirectories
-            for root, dirs, files in os.walk(build_dir):
-                if lib in files:
-                    src = os.path.join(root, lib)
-                    break
-        if os.path.exists(src):
-            shutil.copy2(src, output_dir)
-            print(f"Copied {lib} to {output_dir}")
-
-    os.chdir(prev_dir)
-    print("litehtml build complete!")
-
-
 def clone_repo_if_needed(
     targetDir: str, name: str, repoUrl: str, branch: str, acceptedCommitSHA: str
 ):
@@ -238,6 +163,29 @@ def clone_repo_if_needed(
     # os.chdir(prevDir)
 
 
+def use_pip_pkgconf():
+    """
+    The vcpkg revision pinned by cesium-native downloads pkg-config from
+    MSYS2 mirrors that no longer host those package versions (404).
+    `pip install pkgconf` provides a native pkgconf.exe we can use instead.
+    """
+    if os.name != OS_WIN or "PKG_CONFIG" in os.environ:
+        return
+    try:
+        import pkgconf  # noqa: F401
+    except ImportError:
+        print("Warning: PKG_CONFIG not set and 'pkgconf' not installed (pip install pkgconf); "
+              "vcpkg may fail downloading pkg-config from MSYS2.")
+        return
+    exe = os.path.join(os.path.dirname(pkgconf.__file__), ".bin", "pkgconf.exe")
+    if os.path.exists(exe):
+        os.environ["PKG_CONFIG"] = exe
+        # vcpkg scrubs the environment of port builds unless told otherwise
+        keep = os.environ.get("VCPKG_KEEP_ENV_VARS", "")
+        os.environ["VCPKG_KEEP_ENV_VARS"] = ";".join(filter(None, [keep, "PKG_CONFIG"]))
+        print(f"Using pkgconf from {exe}")
+
+
 # Configure with CMake
 def configure_native(argumentsDict):
     print("Configuring Cesium Native")
@@ -249,23 +197,7 @@ def configure_native(argumentsDict):
     # Assume you already have the triplet (for now)
     triplet: str = determine_triplet()
     os.environ["VCPKG_TRIPLET"] = triplet
-    if os.name == OS_WIN and "PKG_CONFIG" not in os.environ:
-        # The vcpkg revision pinned by cesium-native downloads pkg-config from
-        # MSYS2 mirrors that no longer host those package versions (404).
-        # `pip install pkgconf` provides a native pkgconf.exe we can use instead.
-        try:
-            import pkgconf  # noqa: F401
-
-            exe = os.path.join(os.path.dirname(pkgconf.__file__), ".bin", "pkgconf.exe")
-            if os.path.exists(exe):
-                os.environ["PKG_CONFIG"] = exe
-                # vcpkg scrubs the environment of port builds unless told otherwise
-                keep = os.environ.get("VCPKG_KEEP_ENV_VARS", "")
-                os.environ["VCPKG_KEEP_ENV_VARS"] = ";".join(filter(None, [keep, "PKG_CONFIG"]))
-                print(f"Using pkgconf from {exe}")
-        except ImportError:
-            print("Warning: PKG_CONFIG not set and 'pkgconf' not installed (pip install pkgconf); "
-                  "vcpkg may fail downloading pkg-config from MSYS2.")
+    use_pip_pkgconf()
     # Run Cmake with the /MT flag on
     cmakeArgs = [
         find_cmake(),
@@ -387,10 +319,9 @@ def install_additional_libs():
     vcpkgPath = find_ezvcpkg_path()
     execExtension = ".exe" if os.name == OS_WIN else ""
     executable = "%s/%s" % (vcpkgPath, "vcpkg" + execExtension)
+    use_pip_pkgconf()
     subprocess.run([executable, "install", "uriparser:%s" % (determine_triplet())])
     subprocess.run([executable, "install", "ada-url:%s" % (determine_triplet())])
-    if os.name == OS_WIN:
-        subprocess.run([executable, "install", "curl:%s" % (determine_triplet())])
 
 
 def find_ms_build() -> str:
