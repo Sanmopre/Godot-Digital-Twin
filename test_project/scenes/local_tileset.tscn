@@ -13,16 +13,16 @@ sky = SubResource("Sky_1n0vj")
 ambient_light_source = 3
 tonemap_mode = 2
 
-[node name="LocalTilesetDemo" type="Node3D" unique_id=1011274279]
+[node name="LocalTilesetDemo" type="Node3D" unique_id=1877899442]
 
-[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=456178889]
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=799718752]
 environment = SubResource("Environment_yvbta")
 
-[node name="Sun" type="DirectionalLight3D" parent="." unique_id=30746610]
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=583093986]
 transform = Transform3D(0.81915206, -0.46984634, 0.32898995, 0, 0.57357645, 0.81915206, -0.57357645, -0.6710101, 0.46984634, 0, 0, 0)
 shadow_enabled = true
 
-[node name="CesiumGeoreference" type="CesiumGeoreference" parent="." unique_id=3708112]
+[node name="CesiumGeoreference" type="CesiumGeoreference" parent="." unique_id=1991285984]
 ecefX = -1270657.3258511694
 ecefY = -4745371.060499523
 ecefZ = 4056822.014584779
@@ -31,10 +31,10 @@ longitude = -104.9903
 altitude = 1660.0000000186265
 transform = Transform3D(0.9659696, -0.25865552, 0, -0.19889621, -0.74279374, 0.63929474, -0.16535711, -0.6175393, -0.7689618, 0, 0, 0)
 
-[node name="SampleCityTileset" type="Cesium3DTileset" parent="CesiumGeoreference" unique_id=446809411]
+[node name="SampleCityTileset" type="Cesium3DTileset" parent="CesiumGeoreference" unique_id=1509556752]
 url = "res://tilesets/sample_city/tileset.json"
 
-[node name="CesiumDynamicCam" type="Camera3D" parent="." unique_id=1363012077 node_paths=PackedStringArray("globe_node", "tilesets")]
+[node name="CesiumDynamicCam" type="Camera3D" parent="." unique_id=1221551428 node_paths=PackedStringArray("globe_node", "tilesets")]
 script = ExtResource("1_7w083")
 globe_node = NodePath("../CesiumGeoreference")
 tilesets = [NodePath("../CesiumGeoreference/SampleCityTileset")]
