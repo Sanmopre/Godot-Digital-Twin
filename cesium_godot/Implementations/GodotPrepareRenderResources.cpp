@@ -8,6 +8,8 @@
 #include "glm/ext/vector_double3.hpp"
 #include "glm/fwd.hpp"
 #include "godot_cpp/core/error_macros.hpp"
+#include <godot_cpp/core/object.hpp>
+#include <memory>
 
 #if defined(CESIUM_GD_EXT)
 #include <godot_cpp/classes/mesh_instance3d.hpp>
@@ -31,199 +33,104 @@ using namespace godot;
 using namespace CesiumAsync;
 using namespace Cesium3DTilesSelection;
 
+Cesium3DTile* GodotPrepareRenderResources::get_tile_node(const void* renderResources)
+{
+	if (renderResources == nullptr) {
+		return nullptr;
+	}
+	const auto* resources = static_cast<const TileRenderResources*>(renderResources);
+	return Object::cast_to<Cesium3DTile>(ObjectDB::get_instance(resources->nodeId));
+}
+
 CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> GodotPrepareRenderResources::prepareInLoadThread(const CesiumAsync::AsyncSystem& asyncSystem, Cesium3DTilesSelection::TileLoadResult&& tileLoadResult, const glm::dmat4& transform, const std::any& rendererOptions)
 {
-	CesiumGltf::Model* model = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
-
-	if (model == nullptr) {
-		return asyncSystem.createResolvedFuture(TileLoadResultAndRenderResources{ std::move(tileLoadResult), nullptr });
+	// Runs on a worker thread: build plain vertex/image data only. Nodes and
+	// GPU resources are created in prepareInMainThread.
+	const CesiumGltf::Model* model = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
+	void* loadResult = nullptr;
+	if (model != nullptr) {
+		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform);
+		loadResult = data.release();
 	}
-
-	return asyncSystem.createFuture<TileLoadResultAndRenderResources>([=, this, tileLoadResult = std::move(tileLoadResult)](Promise<TileLoadResultAndRenderResources> p_promise) mutable {
-		// Re-extract model pointer since tileLoadResult was moved
-		CesiumGltf::Model* movedModel = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
-		if (movedModel == nullptr) {
-			ERR_PRINT("Model was invalidated after move!");
-			TileLoadResultAndRenderResources errorResult{ std::move(tileLoadResult), nullptr };
-			p_promise.resolve(errorResult);
-			return;
-		}
-
-		Error err;
-		Ref<ArrayMesh> meshData = CesiumGDModelLoader::generate_meshes_from_model(*movedModel, &err);
-
-		if (err != Error::OK) {
-			String errorMsg = String("Error generating meshes for tile ") + REFLECT_ERR_NAME(err);
-			ERR_PRINT(errorMsg);
-			// Always resolve with nullptr - reject() crashes with LIBASYNC_NO_EXCEPTIONS
-			TileLoadResultAndRenderResources errorResult{ std::move(tileLoadResult), nullptr };
-			p_promise.resolve(errorResult);
-			return;
-		}
-
-		Cesium3DTile* instance = memnew(Cesium3DTile);
-		instance->set_mesh(meshData);
-
-		// Check if model has nodes before accessing
-		if (movedModel->nodes.empty()) {
-			ERR_PRINT("Tile model has no nodes - cannot render");
-			TileLoadResultAndRenderResources errorResult{ std::move(tileLoadResult), nullptr };
-			p_promise.resolve(errorResult);
-			return;
-		}
-
-		// Placement (full tile transform) is computed on the main thread in
-		// prepareInMainThread, once the tile's transform is final.
-		instance->set_tileset_no_reparent(this->m_tileset);
-
-		if (this->m_tileset->get_create_physics_meshes()) {
-			instance->generate_tile_collision();
-		}
-
-		// Metadata extraction
-		const CesiumGltf::ExtensionModelExtStructuralMetadata* modelMetadata = movedModel->getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>();
-		instance->add_metadata(movedModel, modelMetadata);
-
-		TileLoadResultAndRenderResources result{
-			std::move(tileLoadResult),
-			static_cast<void*>(instance)
-		};
-
-		p_promise.resolve(result);
-
-	});
+	return asyncSystem.createResolvedFuture(TileLoadResultAndRenderResources{ std::move(tileLoadResult), loadResult });
 }
 
 void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadThreadResult)
 {
-	// If load thread failed, pLoadThreadResult will be nullptr
 	if (pLoadThreadResult == nullptr) {
 		return nullptr;
 	}
+	std::unique_ptr<TileBuildData> data(static_cast<TileBuildData*>(pLoadThreadResult));
 
-	const Cesium3DTilesSelection::TileContent& content = tile.getContent();
-	const Cesium3DTilesSelection::TileRenderContent* pRenderContent = content.getRenderContent();
-
-	if (pRenderContent == nullptr) {
-		return pLoadThreadResult;
+	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, this->m_tileset->get_ignore_khr_materials_unlit());
+	if (meshes.empty()) {
+		return nullptr;
 	}
 
-	const CesiumGltf::Model& model = pRenderContent->getModel();
-	Cesium3DTile* instance = reinterpret_cast<Cesium3DTile*>(pLoadThreadResult);
-
-	// engine <- ECEF <- tile <- RTC center <- glTF up axis <- glTF root node
-	glm::dmat4 tileTransform = tile.getTransform();
-	tileTransform = CesiumGDModelLoader::apply_rtc_center(model, tileTransform);
-	tileTransform = CesiumGDModelLoader::apply_gltf_up_axis_transform(model, tileTransform);
-	const glm::dmat4 fullTransform =
-			CesiumMathUtils::ecef_to_engine_matrix() * tileTransform * CesiumMathUtils::gltf_root_node_transform(model);
-
-	// Rotation/scale goes on the node (single precision is fine there), the
-	// translation is kept in double and applied relative to the origin.
-	Basis basis(
-			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[0])),
-			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[1])),
-			CesiumMathUtils::from_glm_vec3(glm::dvec3(fullTransform[2])));
-	// Basis(x, y, z) takes the axes (columns), matching glm's column vectors
-
-	CesiumGeoreference* geoReferenceNode = nullptr;
-	if (this->m_tileset->is_georeferenced(&geoReferenceNode)) {
-		basis.scale(Vector3(1, 1, 1) * geoReferenceNode->get_scale_factor());
+	Cesium3DTile* instance = memnew(Cesium3DTile);
+	instance->set_tileset_no_reparent(this->m_tileset);
+	instance->set_mesh(meshes[0]);
+	for (size_t i = 1; i < meshes.size(); ++i) {
+		// Tiles with more than 256 surfaces
+		MeshInstance3D* extra = memnew(MeshInstance3D);
+		extra->set_mesh(meshes[i]);
+		instance->add_child(extra);
 	}
-	instance->set_basis(basis);
-	instance->set_original_position(glm::dvec3(fullTransform[3]));
-		return pLoadThreadResult;
+
+	// Vertices are float offsets (in ECEF axes) from the anchor, which is kept
+	// in double precision and re-applied relative to the georeference origin.
+	// The tileset space is ECEF-aligned: the georeference node carries the ECEF -> engine
+	// rotation (and scale), so the tile itself has an identity basis.
+	instance->set_original_position(data->anchorEcef);
+
+	if (this->m_tileset->get_create_physics_meshes()) {
+		instance->generate_tile_collision();
+	}
+
+	const Cesium3DTilesSelection::TileRenderContent* pRenderContent = tile.getContent().getRenderContent();
+	if (pRenderContent != nullptr) {
+		const CesiumGltf::Model& model = pRenderContent->getModel();
+		instance->add_metadata(&model, model.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>());
+	}
+
+	return new TileRenderResources{ instance->get_instance_id() };
 }
 
 void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void* pMainThreadResult) noexcept
 {
-	const auto& tileId = tile.getTileID();
-	uint64_t hash = static_cast<uint64_t>(std::visit(CesiumVariantHash{}, tileId));
-	auto* instance = static_cast<Cesium3DTile*>(pMainThreadResult);
-	this->m_tileset->call_deferred("free_tile", instance, hash);
-}
+	// Loaded but never prepared on the main thread
+	delete static_cast<TileBuildData*>(pLoadThreadResult);
 
-void GodotPrepareRenderResources::attachRasterInMainThread(const Tile& tile, int32_t overlayTextureCoordinateID, const CesiumRasterOverlays::RasterOverlayTile& rasterTile, void* pMainThreadRendererResources, const glm::dvec2& translation, const glm::dvec2& scale)
-{
-	const Cesium3DTilesSelection::TileContent& content = tile.getContent();
-	void* rawRenderResources = content.getRenderContent()->getRenderResources();
-	auto* meshInstance = static_cast<Cesium3DTile*>(rawRenderResources);
-	if (meshInstance == nullptr) return;
-
-	Ref<ImageTexture> godotTexture = static_cast<ImageTexture*>(pMainThreadRendererResources);
-	std::string key = rasterTile.getOverlay().getName();
-
-	//Get all primitives (surfaces) in the mesh tile
-	uint32_t primitiveIndex = 0;
-	const CesiumGltf::Model& model = content.getRenderContent()->getModel();
-	std::string overlayAttributeName = "_CESIUMOVERLAY_" + std::to_string(overlayTextureCoordinateID);
-
-	Ref<ArrayMesh> arrayMesh = meshInstance->get_mesh();
-
-	const Vector2 scaleFactors = CesiumMathUtils::from_glm_vec2(scale);
-	const Vector2 translationOffsets = CesiumMathUtils::from_glm_vec2(translation);
-	
-	for (const CesiumGltf::Mesh& mesh : model.meshes) {
-		for (const CesiumGltf::MeshPrimitive& primitive : mesh.primitives) {
-			// We will allow this use of auto for now... for now
-			auto attributeIt = primitive.attributes.find(overlayAttributeName);
-			if (attributeIt == primitive.attributes.end()) {
-				continue;
-			}
-
-			Array arrays = arrayMesh->surface_get_arrays(primitiveIndex);
-
-			int32_t uvIndex = attributeIt->second;
-
-			Ref<StandardMaterial3D> godotMaterial = memnew(StandardMaterial3D);
-			const CesiumGltf::Material& mat = model.materials.at(primitive.material);
-			Error err = CesiumGDModelLoader::copy_material_properties(mat, godotMaterial, model);
-			godotMaterial->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, godotTexture);
-			godotMaterial->set_uv1_scale(Vector3(scale.x, -scale.y, 1.0));
-			godotMaterial->set_uv1_offset(Vector3(translation.x, 1 - translation.y, 1.0));
-			if (err != Error::OK) {
-				ERR_PRINT(String("Could not set texture for Raster Overlay, error: ") + REFLECT_ERR_NAME(err));
-				continue;
-			}
-
-			//Apply the texture to the surface
-			err = CesiumGDModelLoader::apply_surface_to_mesh(primitive, arrayMesh, arrays);
-			if (err != Error::OK) {
-				ERR_PRINT(String("Could not set texture for Raster Overlay, error: ") + REFLECT_ERR_NAME(err));
-				continue;
-			}
-
-			arrayMesh->surface_set_material(primitiveIndex, godotMaterial);
-
-			primitiveIndex++;
+	if (pMainThreadResult != nullptr) {
+		// The node may already be gone (e.g. freed together with the tileset)
+		Cesium3DTile* instance = get_tile_node(pMainThreadResult);
+		if (instance != nullptr) {
+			instance->queue_free();
 		}
+		delete static_cast<TileRenderResources*>(pMainThreadResult);
 	}
-	meshInstance->set_mesh(arrayMesh);
 }
 
-void GodotPrepareRenderResources::detachRasterInMainThread(const Tile& tile, int32_t overlayTextureCoordinateID, const CesiumRasterOverlays::RasterOverlayTile& rasterTile, void* pMainThreadRendererResources) noexcept
+// Raster overlays are not supported (they only came from Cesium ion); cesium-native
+// never calls these unless an overlay is added to the tileset.
+void GodotPrepareRenderResources::attachRasterInMainThread(const Tile&, int32_t, const CesiumRasterOverlays::RasterOverlayTile&, void*, const glm::dvec2&, const glm::dvec2&)
 {
-
 }
 
-void* GodotPrepareRenderResources::prepareRasterInLoadThread(CesiumGltf::ImageAsset& image, const std::any& rendererOptions)
+void GodotPrepareRenderResources::detachRasterInMainThread(const Tile&, int32_t, const CesiumRasterOverlays::RasterOverlayTile&, void*) noexcept
 {
-	//I guess we just generate mip maps here (?
-	CesiumGltfReader::ImageDecoder::generateMipMaps(image);
+}
+
+void* GodotPrepareRenderResources::prepareRasterInLoadThread(CesiumGltf::ImageAsset&, const std::any&)
+{
 	return nullptr;
 }
 
-void* GodotPrepareRenderResources::prepareRasterInMainThread(CesiumRasterOverlays::RasterOverlayTile& rasterTile, void* pLoadThreadResult)
+void* GodotPrepareRenderResources::prepareRasterInMainThread(CesiumRasterOverlays::RasterOverlayTile&, void*)
 {
-	const CesiumGltf::ImageAsset& imageCesium = *rasterTile.getImage().get();
-	Ref<ImageTexture> godotTexture = CesiumGDTextureLoader::load_image_texture(imageCesium, false, true);
-	godotTexture->reference();
-	return static_cast<void*>(godotTexture.ptr());
+	return nullptr;
 }
 
-void GodotPrepareRenderResources::freeRaster(const CesiumRasterOverlays::RasterOverlayTile& rasterTile, void* pLoadThreadResult, void* pMainThreadResult) noexcept
+void GodotPrepareRenderResources::freeRaster(const CesiumRasterOverlays::RasterOverlayTile&, void*, void*) noexcept
 {
-	auto* rasterMainThreadTexture = static_cast<ImageTexture*>(pMainThreadResult);
-	if (rasterMainThreadTexture == nullptr) return;
-	rasterMainThreadTexture->unreference();
 }

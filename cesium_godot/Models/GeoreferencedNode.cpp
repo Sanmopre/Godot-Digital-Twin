@@ -13,45 +13,48 @@ void GeoreferencedMesh::_ready() {
 	if (this->get_georeference()->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
 		return;
 	}
-	// Use the georeference's origin to apply the difference in engine coords
-	Vector3 ecefOrigin = CesiumMathUtils::from_glm_vec3(this->get_georeference()->get_ecef_position());
-	Vector3 objectPos = this->get_georeference()->get_tx_engine_to_ecef().xform(this->get_global_position());
-	this->set_ecef_position(objectPos + ecefOrigin);
+	// The node was placed in engine space relative to the origin: anchor it in ECEF
+	this->set_engine_position(this->get_global_position());
 }
 
-void GeoreferencedMesh::apply_position_on_globe(const glm::dvec3& engineOrigin) {
-	glm::dvec3 globalPos = this->m_originalPosition - engineOrigin;
-	this->set_global_position(CesiumMathUtils::from_glm_vec3(globalPos));
+void GeoreferencedMesh::apply_position_on_globe(const glm::dvec3& ecefOrigin) {
+	// Subtract in double, then the small offset goes to float
+	this->set_position(CesiumMathUtils::from_glm_vec3(this->m_originalPosition - ecefOrigin));
+}
+
+glm::dvec3 GeoreferencedMesh::current_origin_ecef() const {
+	const CesiumGeoreference* georef = this->get_georeference();
+	if (georef == nullptr || georef->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
+		return glm::dvec3(0.0);
+	}
+	return georef->get_ecef_position();
 }
 
 const glm::dvec3& GeoreferencedMesh::get_original_position() const {
 	return this->m_originalPosition;
 }
 
-void GeoreferencedMesh::set_original_position(const glm::dvec3& position) {
-	this->m_originalPosition = position;
+void GeoreferencedMesh::set_original_position(const glm::dvec3& ecefPosition) {
+	this->m_originalPosition = ecefPosition;
 }
 
 void GeoreferencedMesh::set_engine_position(const Vector3& position) {
-	const CesiumGeoreference* georef = this->m_tileset->get_georeference_node();
-	this->m_originalPosition = CesiumMathUtils::to_glm_dvec3(position);
-	glm::dvec3 engineOrigin = CesiumMathUtils::ecef_to_engine(georef->get_ecef_position());
-	this->apply_position_on_globe(engineOrigin);
+	// Engine position (relative to the origin) -> ECEF
+	const CesiumGeoreference* georef = this->get_georeference();
+	ERR_FAIL_NULL(georef);
+	const Vector3 offsetEcef = georef->get_tx_engine_to_ecef().basis.xform(position);
+	this->m_originalPosition = this->current_origin_ecef() + CesiumMathUtils::to_glm_dvec3(offsetEcef);
+	this->apply_position_on_globe(this->current_origin_ecef());
 }
 
 void GeoreferencedMesh::set_ecef_position(const Vector3& position) {
-	const CesiumGeoreference* georef = this->m_tileset->get_georeference_node();
-	Vector3 enginePos = georef->get_tx_ecef_to_engine().xform(position);
-	
-	this->m_originalPosition = CesiumMathUtils::to_glm_dvec3(enginePos);
-	glm::dvec3 engineOrigin = CesiumMathUtils::ecef_to_engine(georef->get_ecef_position());
-	this->apply_position_on_globe(engineOrigin);
+	this->m_originalPosition = CesiumMathUtils::to_glm_dvec3(position);
+	this->apply_position_on_globe(this->current_origin_ecef());
 }
 
 
 Vector3 GeoreferencedMesh::get_ecef_position() const {
-	Vector3 originalPos = CesiumMathUtils::from_glm_vec3(this->m_originalPosition);
-	return this->m_tileset->get_georeference_node()->get_tx_engine_to_ecef().xform(originalPos);
+	return CesiumMathUtils::from_glm_vec3(this->m_originalPosition);
 }
 
 void GeoreferencedMesh::set_tileset(Cesium3DTileset* tileset) {
@@ -64,7 +67,10 @@ void GeoreferencedMesh::set_tileset_no_reparent(Cesium3DTileset* tileset) {
 }
 
 Vector3 GeoreferencedMesh::get_engine_position() const {
-	return CesiumMathUtils::from_glm_vec3(this->m_originalPosition);
+	const CesiumGeoreference* georef = this->get_georeference();
+	ERR_FAIL_NULL_V(georef, Vector3());
+	const Vector3 offset = CesiumMathUtils::from_glm_vec3(this->m_originalPosition - this->current_origin_ecef());
+	return georef->get_tx_ecef_to_engine().basis.xform(offset);
 }
 
 
@@ -73,7 +79,7 @@ Cesium3DTileset* GeoreferencedMesh::get_tileset() const {
 }
 
 CesiumGeoreference* GeoreferencedMesh::get_georeference() const {
-	return this->m_tileset->get_georeference_node();
+	return this->m_tileset != nullptr ? this->m_tileset->get_georeference_node() : nullptr;
 }
 
 

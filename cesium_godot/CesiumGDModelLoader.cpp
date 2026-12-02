@@ -35,197 +35,636 @@ using namespace godot;
 #include "CesiumGltf/ExtensionKhrTextureTransform.h"
 #include <CesiumGltf/ExtensionKhrMaterialsUnlit.h>
 #include "CesiumGeometry/Transforms.h"
+#include <CesiumGltf/AccessorUtility.h>
+#include <CesiumGltf/AccessorView.h>
+#include <CesiumGltf/ExtensionExtMeshGpuInstancing.h>
+#include <CesiumGltfContent/GltfUtilities.h>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <limits>
+#include <optional>
+#include <unordered_map>
+#include <variant>
 
 #undef OPAQUE
 
 constexpr int32_t RGBA_CHANNEL_COUNT = 4;
 constexpr int32_t RGB_CHANNEL_COUNT = 3;
 
-Ref<ArrayMesh> CesiumGDModelLoader::generate_meshes_from_model(const CesiumGltf::Model& model, Error* error)
-{	
-	std::vector<CesiumGltf::Mesh> gltfMeshes = model.meshes;
+namespace {
 
-	std::unordered_map<int32_t, Ref<StandardMaterial3D>> materialsMap;
+using CesiumGltf::Accessor;
+using CesiumGltf::AccessorView;
+using CesiumGltf::AccessorViewStatus;
+using CesiumGltf::CountFromAccessor;
+using CesiumGltf::ExtensionExtMeshGpuInstancing;
+using CesiumGltf::ExtensionKhrMaterialsUnlit;
+using CesiumGltf::GpuCompressedPixelFormat;
+using CesiumGltf::ImageAsset;
+using CesiumGltf::IndexAccessorType;
+using CesiumGltf::MaterialPBRMetallicRoughness;
+using CesiumGltf::MeshPrimitive;
+using CesiumGltf::Model;
+using CesiumGltf::NormalAccessorType;
+using CesiumGltf::PositionAccessorType;
+using CesiumGltf::QuaternionAccessorType;
+using CesiumGltf::Sampler;
+using CesiumGltf::StatusFromAccessor;
+using CesiumGltf::TexCoordAccessorType;
+using CesiumGltf::TexCoordFromAccessor;
+using CesiumGltf::getIndexAccessorView;
+using CesiumGltf::getNormalAccessorView;
+using CesiumGltf::getPositionAccessorView;
+using CesiumGltf::getQuaternionAccessorView;
+using CesiumGltf::getTexCoordAccessorView;
+using CesiumGltf::AccessorTypes;
 
-	Ref<ArrayMesh> meshInstance = memnew(ArrayMesh);
+constexpr int32_t MAX_SURFACES_PER_MESH = 256; // RenderingServer limit
 
-	Ref<Shader> texture_transform_shader = godot::ResourceLoader::get_singleton()->load("res://Shaders/spatial_texture_rotation.gdshader");
-	texture_transform_shader.instantiate();
-	if (!texture_transform_shader.is_valid()) {
-		texture_transform_shader.instantiate();
-
-		String code = R"(
-		shader_type spatial;
-
-		uniform sampler2D albedo_texture : source_color;
-		uniform vec2 uv_offset = vec2(0.0);
-		uniform vec2 uv_scale = vec2(1.0);
-		uniform float uv_rotation = 0.0;
-
-		vec2 rotate_uv(vec2 uv, float angle) {
-			float s = sin(angle);
-			float c = cos(angle);
-			mat2 rot = mat2(c, -s, s, c);
-			return rot * uv;
-		}
-
-		void fragment() {
-			vec2 uv = UV;
-			uv *= uv_scale;
-			uv = rotate_uv(uv, uv_rotation);
-			uv += uv_offset;
-			vec4 albedo = texture(albedo_texture, uv);
-			ALBEDO = albedo.rgb;
-			ALPHA = albedo.a;
-		}
-		)";
-
-		texture_transform_shader->set_code(code);
+/// Transforms of every instance of a node with EXT_mesh_gpu_instancing, in the
+/// node's local frame. Empty when the node has no (valid) instancing data.
+std::vector<glm::dmat4> read_gpu_instances(const Model& model, const CesiumGltf::Node& node) {
+	std::vector<glm::dmat4> result;
+	const ExtensionExtMeshGpuInstancing* ext = node.getExtension<ExtensionExtMeshGpuInstancing>();
+	if (ext == nullptr || ext->attributes.empty()) {
+		return result;
 	}
-
-	*error = Error::OK;
-	for (const CesiumGltf::Mesh& mesh : gltfMeshes) {
-		int32_t surfaceIndex = 0;
-		for (const CesiumGltf::MeshPrimitive& primitive : mesh.primitives) {
-
-			const CesiumGltf::Model* modelReference = &model;
-
-			// Create the material for the gltf
-			Ref<StandardMaterial3D> godotMaterial = memnew(StandardMaterial3D);
-			const CesiumGltf::Material& mat = modelReference->materials.at(primitive.material);
-			copy_material_properties(mat, godotMaterial, *modelReference);
-
-			// Then copy all the other properties defined in the file
-			Vector<Vector3> vertices = get_attribute_from_primitive<Vector3>(primitive, model, "POSITION");
-
-			if (vertices.is_empty()) {
-				ERR_PRINT("Mesh did not have a vertex buffer!");
-				return meshInstance;
-			}
-
-			Vector<Vector3> normals = get_attribute_from_primitive<Vector3>(primitive, model, "NORMAL", [&](Vector3& normal) {
-				// We will Invert all normal IF the cull mode is front
-				if (mat.doubleSided) {
-					normal *= -1.0;
-				}
-			});
-
-			Vector<Vector2> textureCoords = get_attribute_from_primitive<Vector2>(primitive, model, "TEXCOORD_0", [](Vector2& uv) {
-				uv = uv.clamp(Vector2(0, 0), Vector2(1, 1));
-			});
-			Vector<Vector2> textureCoords1 = get_attribute_from_primitive<Vector2>(primitive, model, "TEXCOORD_1");
-
-			// Try to get Cesium Overlays if the texcoords are not updated
-			if (textureCoords.is_empty()) {
-				textureCoords = get_attribute_from_primitive<Vector2>(primitive, model, "_CESIUMOVERLAY_0", [](Vector2& uv) {
-	        uv = uv.clamp(Vector2(0, 0), Vector2(1, 1));
-				});
-			}
-			if (textureCoords1.is_empty()) {
-				textureCoords1 = get_attribute_from_primitive<Vector2>(primitive, model, "_CESIUMOVERLAY_1", [](Vector2& uv) {
-    		});
-			}
-
-			Vector<int32_t> indexBuffer = get_index_buffer_from_primitive(primitive, model, error);
-
-			// Default index buffer if it is empty
-			if (indexBuffer.is_empty()) {
-				for (int32_t i = 0; i < vertices.size(); i++) {
-					indexBuffer.push_back(i);
-				}
-			}
-
-			// Required mesh data
-			Array arrays;
-			// We need to do some extra stuff if we're on the extension
-			#if defined(CESIUM_GD_EXT)
-			arrays = generate_array_mesh_ext(vertices, indexBuffer, normals, textureCoords, textureCoords1);
-
-			if (normals.is_empty()) {
-				godotMaterial->set_shading_mode(BaseMaterial3D::ShadingMode::SHADING_MODE_UNSHADED);
-			}
-			
-			#elif defined(CESIUM_GD_MODULE)
-			arrays.resize(ArrayMesh::ARRAY_MAX);
-			arrays[ArrayMesh::ARRAY_VERTEX] = vertices;
-			arrays[ArrayMesh::ARRAY_INDEX] = indexBuffer;
-
-			if (!normals.is_empty()) {
-				arrays[ArrayMesh::ARRAY_NORMAL] = normals;
-			}
-			else {
-				godotMaterial->set_shading_mode(BaseMaterial3D::ShadingMode::SHADING_MODE_UNSHADED);
-			}
-
-			if (!textureCoords.is_empty()) {
-				arrays[ArrayMesh::ARRAY_TEX_UV] = textureCoords;
-			}
-
-			if (!textureCoords1.is_empty()) {
-				arrays[ArrayMesh::ARRAY_TEX_UV2] = textureCoords1;
-			}
-			#endif
-			
-			Ref<Material> finalMaterial = godotMaterial;
-			if (modelReference->hasExtension<CesiumGltf::ExtensionKhrMaterialsUnlit>()) {
-				godotMaterial->set_shading_mode(BaseMaterial3D::ShadingMode::SHADING_MODE_UNSHADED);
-			}
-
-			if (modelReference->hasExtension<CesiumGltf::ExtensionKhrTextureTransform>()) {
-				const CesiumGltf::ExtensionKhrTextureTransform* texture_transform_ext = modelReference->getExtension<CesiumGltf::ExtensionKhrTextureTransform>();
-				if (texture_transform_ext) {
-					const std::vector<double>& offsetVec = texture_transform_ext->offset;
-					const std::vector<double>& scaleVec = texture_transform_ext->scale;
-					float rotation_value = texture_transform_ext->rotation;
-
-					Vector3 offsetVector3 = Vector3(0, 0, 0);
-					Vector3 scaleVector3 = Vector3(1, 1, 1);
-
-					if (offsetVec.size() == 2) {
-						offsetVector3 = Vector3(offsetVec[0], offsetVec[1], 0);
-					}
-
-					if (scaleVec.size() == 2) {
-						scaleVector3 = Vector3(scaleVec[0], scaleVec[1], 1);
-					}
-
-					if (texture_transform_shader.is_valid()) {
-						Ref<ShaderMaterial> shaderMat;
-						shaderMat.instantiate();
-						shaderMat->set_shader(texture_transform_shader);
-
-						Ref<Texture2D> albedo_texture_mat = godotMaterial->get_texture(BaseMaterial3D::TEXTURE_ALBEDO);
-						shaderMat->set_shader_parameter("albedo_texture", albedo_texture_mat);
-
-						shaderMat->set_shader_parameter("uv_offset", offsetVector3);
-						shaderMat->set_shader_parameter("uv_scale", scaleVector3);
-						shaderMat->set_shader_parameter("uv_rotation", rotation_value);
-						
-						finalMaterial = shaderMat;
-					}
-					else {
-
-						if (offsetVec.size() == 2) {
-							godotMaterial->set_uv1_offset(offsetVector3);
-						}
-
-
-						if (scaleVec.size() == 2) {
-							godotMaterial->set_uv1_scale(scaleVector3);
-						}
-					}
-					
-				}
-			}
-
-			*error = apply_surface_to_mesh(primitive, meshInstance, arrays);
-			meshInstance->surface_set_material(surfaceIndex, finalMaterial);
-			materialsMap.insert_or_assign(primitive.material, finalMaterial);
-
-			surfaceIndex++;
+	auto accessorFor = [&](const char* name) -> const Accessor* {
+		auto it = ext->attributes.find(name);
+		return it == ext->attributes.end() ? nullptr : Model::getSafe(&model.accessors, it->second);
+	};
+	const Accessor* translations = accessorFor("TRANSLATION");
+	const Accessor* rotations = accessorFor("ROTATION");
+	const Accessor* scales = accessorFor("SCALE");
+	int64_t count = 0;
+	for (const Accessor* a : { translations, rotations, scales }) {
+		if (a != nullptr) {
+			count = count == 0 ? a->count : std::min(count, a->count);
 		}
 	}
-	return meshInstance;
+	if (count <= 0) {
+		return result;
+	}
+	result.assign(static_cast<size_t>(count), glm::dmat4(1.0));
+	if (translations != nullptr) {
+		AccessorView<AccessorTypes::VEC3<float>> view(model, *translations);
+		if (view.status() == AccessorViewStatus::Valid) {
+			for (int64_t i = 0; i < count; ++i) {
+				const auto& v = view[i].value;
+				result[i] = glm::translate(result[i], glm::dvec3(v[0], v[1], v[2]));
+			}
+		}
+	}
+	if (rotations != nullptr) {
+		QuaternionAccessorType quatView = getQuaternionAccessorView(model, rotations);
+		std::visit(
+				[&](auto&& view) {
+					using ViewT = std::decay_t<decltype(view)>;
+					if constexpr (!std::is_same_v<ViewT, std::monostate>) {
+						if (view.status() != AccessorViewStatus::Valid) {
+							return;
+						}
+						for (int64_t i = 0; i < count && i < view.size(); ++i) {
+							const auto& q = view[i].value;
+							using C = std::decay_t<decltype(q[0])>;
+							auto norm = [](C c) -> double {
+								if constexpr (std::is_floating_point_v<C>) {
+									return static_cast<double>(c);
+								} else {
+									return std::max(static_cast<double>(c) / std::numeric_limits<C>::max(), -1.0);
+								}
+							};
+							// glTF stores x, y, z, w; glm::dquat takes w, x, y, z
+							glm::dquat quat(norm(q[3]), norm(q[0]), norm(q[1]), norm(q[2]));
+							result[i] = result[i] * glm::mat4_cast(glm::normalize(quat));
+						}
+					}
+				},
+				quatView);
+	}
+	if (scales != nullptr) {
+		AccessorView<AccessorTypes::VEC3<float>> view(model, *scales);
+		if (view.status() == AccessorViewStatus::Valid) {
+			for (int64_t i = 0; i < count; ++i) {
+				const auto& v = view[i].value;
+				result[i] = glm::scale(result[i], glm::dvec3(v[0], v[1], v[2]));
+			}
+		}
+	}
+	return result;
+}
+
+/// Index list as triangle list / line list / points. Returns false on bad data.
+bool read_indices(const Model& model, const MeshPrimitive& primitive, int64_t vertexCount, std::vector<uint32_t>& out) {
+	out.clear();
+	IndexAccessorType indexView = getIndexAccessorView(model, primitive);
+	std::vector<uint32_t> raw;
+	if (std::holds_alternative<std::monostate>(indexView)) {
+		if (primitive.indices >= 0) {
+			return false; // indices declared but unreadable
+		}
+		raw.resize(static_cast<size_t>(vertexCount));
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			raw[i] = static_cast<uint32_t>(i);
+		}
+	} else {
+		bool ok = true;
+		std::visit(
+				[&](auto&& view) {
+					using ViewT = std::decay_t<decltype(view)>;
+					if constexpr (!std::is_same_v<ViewT, std::monostate>) {
+						if (view.status() != AccessorViewStatus::Valid) {
+							ok = false;
+							return;
+						}
+						raw.resize(static_cast<size_t>(view.size()));
+						for (int64_t i = 0; i < view.size(); ++i) {
+							raw[i] = static_cast<uint32_t>(view[i]);
+						}
+					}
+				},
+				indexView);
+		if (!ok) {
+			return false;
+		}
+	}
+
+	switch (primitive.mode) {
+		case MeshPrimitive::Mode::TRIANGLE_STRIP:
+			for (size_t i = 2; i < raw.size(); ++i) {
+				if (i % 2 == 0) {
+					out.insert(out.end(), { raw[i - 2], raw[i - 1], raw[i] });
+				} else {
+					out.insert(out.end(), { raw[i - 1], raw[i - 2], raw[i] });
+				}
+			}
+			break;
+		case MeshPrimitive::Mode::TRIANGLE_FAN:
+			for (size_t i = 2; i < raw.size(); ++i) {
+				out.insert(out.end(), { raw[0], raw[i - 1], raw[i] });
+			}
+			break;
+		case MeshPrimitive::Mode::LINE_LOOP:
+			for (size_t i = 0; i + 1 < raw.size(); ++i) {
+				out.insert(out.end(), { raw[i], raw[i + 1] });
+			}
+			if (raw.size() > 2) {
+				out.insert(out.end(), { raw.back(), raw.front() });
+			}
+			break;
+		case MeshPrimitive::Mode::LINE_STRIP:
+			for (size_t i = 0; i + 1 < raw.size(); ++i) {
+				out.insert(out.end(), { raw[i], raw[i + 1] });
+			}
+			break;
+		case MeshPrimitive::Mode::TRIANGLES:
+			out = std::move(raw);
+			out.resize(out.size() - out.size() % 3);
+			break;
+		case MeshPrimitive::Mode::LINES:
+			out = std::move(raw);
+			out.resize(out.size() - out.size() % 2);
+			break;
+		default: // POINTS
+			out = std::move(raw);
+			break;
+	}
+	for (uint32_t idx : out) {
+		if (static_cast<int64_t>(idx) >= vertexCount) {
+			return false;
+		}
+	}
+	return true;
+}
+
+Mesh::PrimitiveType godot_primitive_type(int32_t mode) {
+	switch (mode) {
+		case MeshPrimitive::Mode::POINTS:
+			return Mesh::PRIMITIVE_POINTS;
+		case MeshPrimitive::Mode::LINES:
+		case MeshPrimitive::Mode::LINE_LOOP:
+		case MeshPrimitive::Mode::LINE_STRIP:
+			return Mesh::PRIMITIVE_LINES;
+		default:
+			return Mesh::PRIMITIVE_TRIANGLES;
+	}
+}
+
+/// Converts a decoded glTF image into a Godot Image with mipmaps (CPU only).
+Ref<Image> to_godot_image(const ImageAsset& asset) {
+	if (asset.width <= 0 || asset.height <= 0 || asset.pixelData.empty()) {
+		return Ref<Image>();
+	}
+	if (asset.compressedPixelFormat != GpuCompressedPixelFormat::NONE) {
+		ERR_PRINT("[3D Tiles] GPU-compressed tile textures are not supported yet");
+		return Ref<Image>();
+	}
+	Image::Format format;
+	if (asset.bytesPerChannel != 1) {
+		return Ref<Image>();
+	}
+	switch (asset.channels) {
+		case 1:
+			format = Image::FORMAT_L8;
+			break;
+		case 2:
+			format = Image::FORMAT_LA8;
+			break;
+		case 3:
+			format = Image::FORMAT_RGB8;
+			break;
+		case 4:
+			format = Image::FORMAT_RGBA8;
+			break;
+		default:
+			return Ref<Image>();
+	}
+	const size_t baseSize = static_cast<size_t>(asset.width) * asset.height * asset.channels;
+	if (asset.pixelData.size() < baseSize) {
+		return Ref<Image>();
+	}
+	PackedByteArray bytes;
+	bytes.resize(static_cast<int64_t>(baseSize));
+	memcpy(bytes.ptrw(), asset.pixelData.data(), baseSize);
+	Ref<Image> image = Image::create_from_data(asset.width, asset.height, false, format, bytes);
+	if (image.is_valid()) {
+		image->generate_mipmaps();
+	}
+	return image;
+}
+
+int32_t image_index_for_texture(const Model& model, int32_t textureIndex, bool* repeat) {
+	const CesiumGltf::Texture* texture = Model::getSafe(&model.textures, textureIndex);
+	if (texture == nullptr) {
+		return -1;
+	}
+	if (repeat != nullptr) {
+		const Sampler* sampler = Model::getSafe(&model.samplers, texture->sampler);
+		*repeat = sampler == nullptr || sampler->wrapS != Sampler::WrapS::CLAMP_TO_EDGE ||
+				sampler->wrapT != Sampler::WrapT::CLAMP_TO_EDGE;
+	}
+	const CesiumGltf::Image* image = Model::getSafe(&model.images, texture->source);
+	if (image == nullptr || image->pAsset == nullptr) {
+		return -1;
+	}
+	return texture->source;
+}
+
+TileMaterialData extract_material(const Model& model, const CesiumGltf::Material& material, std::vector<bool>& usedImages) {
+	TileMaterialData result;
+	auto useImage = [&](int32_t imageIndex) {
+		if (imageIndex >= 0 && imageIndex < static_cast<int32_t>(usedImages.size())) {
+			usedImages[imageIndex] = true;
+		}
+		return imageIndex;
+	};
+	if (material.pbrMetallicRoughness.has_value()) {
+		const MaterialPBRMetallicRoughness& pbr = *material.pbrMetallicRoughness;
+		if (pbr.baseColorFactor.size() >= 4) {
+			// glTF factors are linear, StandardMaterial3D albedo is sRGB
+			Color linear(pbr.baseColorFactor[0], pbr.baseColorFactor[1], pbr.baseColorFactor[2], pbr.baseColorFactor[3]);
+			result.albedo = linear.linear_to_srgb();
+			result.albedo.a = linear.a;
+		}
+		result.metallic = static_cast<float>(pbr.metallicFactor);
+		result.roughness = static_cast<float>(pbr.roughnessFactor);
+		if (pbr.baseColorTexture.has_value()) {
+			result.baseColorImage = useImage(image_index_for_texture(model, pbr.baseColorTexture->index, &result.baseColorRepeat));
+		}
+	}
+	if (material.emissiveFactor.size() >= 3) {
+		result.emissive = Color(material.emissiveFactor[0], material.emissiveFactor[1], material.emissiveFactor[2]).linear_to_srgb();
+	}
+	if (material.emissiveTexture.has_value()) {
+		result.emissiveImage = useImage(image_index_for_texture(model, material.emissiveTexture->index, nullptr));
+	}
+	result.unlit = material.hasExtension<ExtensionKhrMaterialsUnlit>();
+	if (material.alphaMode == CesiumGltf::Material::AlphaMode::MASK) {
+		result.alphaMode = 1;
+	} else if (material.alphaMode == CesiumGltf::Material::AlphaMode::BLEND) {
+		result.alphaMode = 2;
+	}
+	result.alphaCutoff = static_cast<float>(material.alphaCutoff);
+	result.doubleSided = material.doubleSided;
+	return result;
+}
+
+Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVertexColors, const std::vector<Ref<ImageTexture>>& textures) {
+	Ref<StandardMaterial3D> material;
+	material.instantiate();
+	material->set_albedo(data.albedo);
+	material->set_metallic(data.metallic);
+	material->set_roughness(data.roughness);
+	material->set_cull_mode(data.doubleSided ? BaseMaterial3D::CULL_DISABLED : BaseMaterial3D::CULL_BACK);
+	material->set_shading_mode(data.unlit ? BaseMaterial3D::SHADING_MODE_UNSHADED : BaseMaterial3D::SHADING_MODE_PER_PIXEL);
+	material->set_texture_filter(BaseMaterial3D::TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC);
+	material->set_flag(BaseMaterial3D::FLAG_USE_TEXTURE_REPEAT, data.baseColorRepeat);
+	auto textureAt = [&](int32_t index) -> Ref<ImageTexture> {
+		return index >= 0 && index < static_cast<int32_t>(textures.size()) ? textures[index] : Ref<ImageTexture>();
+	};
+	Ref<ImageTexture> albedoTexture = textureAt(data.baseColorImage);
+	if (albedoTexture.is_valid()) {
+		material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, albedoTexture);
+	}
+	Ref<ImageTexture> emissiveTexture = textureAt(data.emissiveImage);
+	if (data.emissive != Color(0, 0, 0, 1) || emissiveTexture.is_valid()) {
+		material->set_feature(BaseMaterial3D::FEATURE_EMISSION, true);
+		material->set_emission(data.emissive);
+		if (emissiveTexture.is_valid()) {
+			material->set_texture(BaseMaterial3D::TEXTURE_EMISSION, emissiveTexture);
+		}
+	}
+	switch (data.alphaMode) {
+		case 1:
+			material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA_SCISSOR);
+			material->set_alpha_scissor_threshold(data.alphaCutoff);
+			break;
+		case 2:
+			material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+			break;
+		default:
+			material->set_transparency(BaseMaterial3D::TRANSPARENCY_DISABLED);
+			break;
+	}
+	if (useVertexColors) {
+		material->set_flag(BaseMaterial3D::FLAG_ALBEDO_FROM_VERTEX_COLOR, true);
+	}
+	return material;
+}
+
+struct PrimitiveInstance {
+	const MeshPrimitive* primitive;
+	glm::dmat4 transform; // glTF local -> ECEF
+};
+
+} // namespace
+
+std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform) {
+	auto data = std::make_unique<TileBuildData>();
+
+	// ECEF <- tile <- RTC center <- glTF up axis (Y-up -> Z-up) <- node hierarchy
+	glm::dmat4 rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, tileTransform);
+	rootTransform = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, rootTransform);
+
+	std::vector<PrimitiveInstance> primitives;
+	model.forEachPrimitiveInScene(-1, [&](const Model& gltf, const CesiumGltf::Node& node, const CesiumGltf::Mesh&, const MeshPrimitive& primitive, const glm::dmat4& nodeTransform) {
+		const glm::dmat4 toEcef = rootTransform * nodeTransform;
+		std::vector<glm::dmat4> instances = read_gpu_instances(gltf, node);
+		if (instances.empty()) {
+			primitives.push_back({ &primitive, toEcef });
+			return;
+		}
+		for (const glm::dmat4& instance : instances) {
+			primitives.push_back({ &primitive, toEcef * instance });
+		}
+	});
+	if (primitives.empty()) {
+		return data;
+	}
+
+	// Anchor: average of the primitive centers, so float offsets stay small
+	glm::dvec3 anchorSum(0.0);
+	int32_t anchorCount = 0;
+	for (const PrimitiveInstance& p : primitives) {
+		auto posIt = p.primitive->attributes.find("POSITION");
+		if (posIt == p.primitive->attributes.end()) {
+			continue;
+		}
+		const Accessor* accessor = Model::getSafe(&model.accessors, posIt->second);
+		if (accessor == nullptr) {
+			continue;
+		}
+		glm::dvec3 localCenter(0.0);
+		if (accessor->min.size() == 3 && accessor->max.size() == 3) {
+			localCenter = glm::dvec3(
+					(accessor->min[0] + accessor->max[0]) * 0.5,
+					(accessor->min[1] + accessor->max[1]) * 0.5,
+					(accessor->min[2] + accessor->max[2]) * 0.5);
+		} else {
+			PositionAccessorType view = getPositionAccessorView(model, *p.primitive);
+			if (view.status() != AccessorViewStatus::Valid || view.size() == 0) {
+				continue;
+			}
+			localCenter = glm::dvec3(view[0].value[0], view[0].value[1], view[0].value[2]);
+		}
+		anchorSum += glm::dvec3(p.transform * glm::dvec4(localCenter, 1.0));
+		anchorCount++;
+	}
+	if (anchorCount == 0) {
+		return data;
+	}
+	data->anchorEcef = anchorSum / static_cast<double>(anchorCount);
+	const glm::dmat4 toAnchor = glm::translate(glm::dmat4(1.0), -data->anchorEcef);
+
+	// Materials and the images they use
+	std::vector<bool> usedImages(model.images.size(), false);
+	data->materials.reserve(model.materials.size());
+	for (const CesiumGltf::Material& material : model.materials) {
+		data->materials.push_back(extract_material(model, material, usedImages));
+	}
+	data->images.resize(model.images.size());
+	for (size_t i = 0; i < model.images.size(); ++i) {
+		if (usedImages[i] && model.images[i].pAsset != nullptr) {
+			data->images[i] = to_godot_image(*model.images[i].pAsset);
+		}
+	}
+
+	std::vector<uint32_t> indices;
+	for (const PrimitiveInstance& p : primitives) {
+		const MeshPrimitive& primitive = *p.primitive;
+		PositionAccessorType positions = getPositionAccessorView(model, primitive);
+		if (positions.status() != AccessorViewStatus::Valid || positions.size() == 0) {
+			continue;
+		}
+		const int64_t vertexCount = positions.size();
+		if (!read_indices(model, primitive, vertexCount, indices) || indices.empty()) {
+			continue;
+		}
+
+		NormalAccessorType normals = getNormalAccessorView(model, primitive);
+		const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == vertexCount;
+		TexCoordAccessorType uv0 = getTexCoordAccessorView(model, primitive, 0);
+		const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == vertexCount &&
+				std::visit(StatusFromAccessor{}, uv0) == AccessorViewStatus::Valid;
+		TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
+		const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
+				std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
+		std::optional<AccessorView<AccessorTypes::VEC4<float>>> colors4;
+		std::optional<AccessorView<AccessorTypes::VEC3<float>>> colors3;
+		auto colorIt = primitive.attributes.find("COLOR_0");
+		if (colorIt != primitive.attributes.end()) {
+			const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
+			if (accessor != nullptr && accessor->componentType == Accessor::ComponentType::FLOAT) {
+				if (accessor->type == Accessor::Type::VEC4) {
+					colors4.emplace(model, *accessor);
+				} else if (accessor->type == Accessor::Type::VEC3) {
+					colors3.emplace(model, *accessor);
+				}
+			}
+		}
+		const bool hasColors = (colors4 && colors4->status() == AccessorViewStatus::Valid && colors4->size() == vertexCount) ||
+				(colors3 && colors3->status() == AccessorViewStatus::Valid && colors3->size() == vertexCount);
+
+		const Mesh::PrimitiveType primitiveType = godot_primitive_type(primitive.mode);
+		const int32_t materialIndex = primitive.material >= 0 && primitive.material < static_cast<int32_t>(model.materials.size()) ? primitive.material : -1;
+
+		// Merge into an existing surface with the same material and layout
+		TileSurfaceData* surface = nullptr;
+		for (TileSurfaceData& s : data->surfaces) {
+			if (s.materialIndex == materialIndex && s.primitiveType == primitiveType && s.hasNormals == hasNormals &&
+					s.hasUv0 == hasUv0 && s.hasUv1 == hasUv1 && s.hasColors == hasColors) {
+				surface = &s;
+				break;
+			}
+		}
+		if (surface == nullptr) {
+			TileSurfaceData& s = data->surfaces.emplace_back();
+			s.primitiveType = primitiveType;
+			s.materialIndex = materialIndex;
+			s.hasNormals = hasNormals;
+			s.hasUv0 = hasUv0;
+			s.hasUv1 = hasUv1;
+			s.hasColors = hasColors;
+			surface = &s;
+		}
+
+		const glm::dmat4 local = toAnchor * p.transform;
+		const glm::dmat3 linear(local);
+		const glm::dmat3 normalMatrix = glm::transpose(glm::inverse(linear));
+		const bool mirrored = glm::determinant(linear) < 0.0;
+
+		const int64_t baseVertex = surface->vertices.size();
+		surface->vertices.resize(baseVertex + vertexCount);
+		Vector3* outVertices = surface->vertices.ptrw() + baseVertex;
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const auto& v = positions[i].value;
+			const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
+			outVertices[i] = Vector3(pos.x, pos.y, pos.z);
+		}
+		if (hasNormals) {
+			surface->normals.resize(baseVertex + vertexCount);
+			Vector3* outNormals = surface->normals.ptrw() + baseVertex;
+			for (int64_t i = 0; i < vertexCount; ++i) {
+				const auto& n = normals[i].value;
+				glm::dvec3 normal = normalMatrix * glm::dvec3(n[0], n[1], n[2]);
+				const double len = glm::length(normal);
+				normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
+				outNormals[i] = Vector3(normal.x, normal.y, normal.z);
+			}
+		}
+		auto appendUvs = [&](const TexCoordAccessorType& view, PackedVector2Array& out) {
+			out.resize(baseVertex + vertexCount);
+			Vector2* outUvs = out.ptrw() + baseVertex;
+			for (int64_t i = 0; i < vertexCount; ++i) {
+				std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ i }, view);
+				outUvs[i] = uv ? Vector2(uv->x, uv->y) : Vector2();
+			}
+		};
+		if (hasUv0) {
+			appendUvs(uv0, surface->uv0);
+		}
+		if (hasUv1) {
+			appendUvs(uv1, surface->uv1);
+		}
+		if (hasColors) {
+			surface->colors.resize(baseVertex + vertexCount);
+			Color* outColors = surface->colors.ptrw() + baseVertex;
+			for (int64_t i = 0; i < vertexCount; ++i) {
+				// Vertex colors are linear in glTF; Godot vertex colors are sRGB
+				if (colors4) {
+					const auto& c = (*colors4)[i].value;
+					Color color = Color(c[0], c[1], c[2]).linear_to_srgb();
+					color.a = c[3];
+					outColors[i] = color;
+				} else {
+					const auto& c = (*colors3)[i].value;
+					outColors[i] = Color(c[0], c[1], c[2]).linear_to_srgb();
+				}
+			}
+		}
+
+		// glTF front faces are counter-clockwise, Godot's are clockwise. The
+		// ECEF -> engine basis is a pure rotation, so flip the winding once
+		// (unless the node transform already mirrors the geometry).
+		const int64_t baseIndex = surface->indices.size();
+		surface->indices.resize(baseIndex + static_cast<int64_t>(indices.size()));
+		int32_t* outIndices = surface->indices.ptrw() + baseIndex;
+		const int32_t offset = static_cast<int32_t>(baseVertex);
+		if (primitiveType == Mesh::PRIMITIVE_TRIANGLES && !mirrored) {
+			for (size_t i = 0; i < indices.size(); i += 3) {
+				outIndices[i] = offset + static_cast<int32_t>(indices[i]);
+				outIndices[i + 1] = offset + static_cast<int32_t>(indices[i + 2]);
+				outIndices[i + 2] = offset + static_cast<int32_t>(indices[i + 1]);
+			}
+		} else {
+			for (size_t i = 0; i < indices.size(); ++i) {
+				outIndices[i] = offset + static_cast<int32_t>(indices[i]);
+			}
+		}
+	}
+	return data;
+}
+
+std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, bool ignoreUnlit) {
+	std::vector<Ref<ArrayMesh>> meshes;
+
+	std::vector<Ref<ImageTexture>> textures(data.images.size());
+	for (size_t i = 0; i < data.images.size(); ++i) {
+		if (data.images[i].is_valid()) {
+			textures[i] = ImageTexture::create_from_image(data.images[i]);
+		}
+	}
+
+	// Cache per (material, vertex colors)
+	std::unordered_map<int64_t, Ref<StandardMaterial3D>> materials;
+	const TileMaterialData defaultMaterial;
+
+	Ref<ArrayMesh> mesh;
+	for (const TileSurfaceData& surface : data.surfaces) {
+		if (surface.vertices.is_empty() || surface.indices.is_empty()) {
+			continue;
+		}
+		if (mesh.is_null() || mesh->get_surface_count() >= MAX_SURFACES_PER_MESH) {
+			mesh.instantiate();
+			meshes.push_back(mesh);
+		}
+		Array arrays;
+		arrays.resize(Mesh::ARRAY_MAX);
+		arrays[Mesh::ARRAY_VERTEX] = surface.vertices;
+		arrays[Mesh::ARRAY_INDEX] = surface.indices;
+		if (surface.hasNormals) {
+			arrays[Mesh::ARRAY_NORMAL] = surface.normals;
+		}
+		if (surface.hasUv0) {
+			arrays[Mesh::ARRAY_TEX_UV] = surface.uv0;
+		}
+		if (surface.hasUv1) {
+			arrays[Mesh::ARRAY_TEX_UV2] = surface.uv1;
+		}
+		if (surface.hasColors) {
+			arrays[Mesh::ARRAY_COLOR] = surface.colors;
+		}
+		mesh->add_surface_from_arrays(surface.primitiveType, arrays);
+
+		const int64_t key = static_cast<int64_t>(surface.materialIndex) * 4 + (surface.hasColors ? 2 : 0) + (surface.hasNormals ? 1 : 0);
+		auto it = materials.find(key);
+		if (it == materials.end()) {
+			TileMaterialData materialData = surface.materialIndex >= 0 && surface.materialIndex < static_cast<int32_t>(data.materials.size())
+					? data.materials[surface.materialIndex]
+					: defaultMaterial;
+			if (ignoreUnlit) {
+				materialData.unlit = false;
+			}
+			Ref<StandardMaterial3D> material = create_material(materialData, surface.hasColors, textures);
+			// Lit geometry without normals cannot be shaded
+			if (!surface.hasNormals && surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES) {
+				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+			}
+			it = materials.emplace(key, material).first;
+		}
+		mesh->surface_set_material(mesh->get_surface_count() - 1, it->second);
+	}
+	return meshes;
 }
 
 Vector<Vector3> CesiumGDModelLoader::generate_normals(const Vector<Vector3>& vertices, const Vector<int32_t>& indices) {
