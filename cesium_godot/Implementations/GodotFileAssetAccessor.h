@@ -12,8 +12,8 @@ using namespace godot;
 #endif
 
 /**
- * @brief Serves local tilesets through Godot's FileAccess. There is no network
- * access: any other URL fails with a 404 and an error message.
+ * @brief Serves local tilesets through Godot's FileAccess and forwards every
+ * other request to a fallback (network) accessor.
  *
  * Handled URL forms:
  *  - res:///path/to/tileset.json   (project files, also inside exported .pck)
@@ -29,7 +29,7 @@ using namespace godot;
  */
 class GodotFileAssetAccessor final : public CesiumAsync::IAssetAccessor {
 public:
-	GodotFileAssetAccessor() = default;
+	explicit GodotFileAssetAccessor(std::shared_ptr<CesiumAsync::IAssetAccessor> fallback);
 
 	CesiumAsync::Future<std::shared_ptr<CesiumAsync::IAssetRequest>>
 	get(const CesiumAsync::AsyncSystem& asyncSystem,
@@ -51,13 +51,15 @@ public:
 	/**
 	 * @brief Converts what a user types (res://a/b.json, user://..., C:\a\b.json,
 	 * /abs/b.json, file://...) into the URL form cesium-native can resolve
-	 * relative URIs against. Other URLs are returned unchanged.
+	 * relative URIs against. Remote URLs are returned unchanged.
 	 */
 	static String normalize_local_url(const String& url);
 
 	/// @brief Converts an internal local URL back into a path FileAccess can open.
 	static String to_godot_path(const std::string& url);
 
+private:
+	std::shared_ptr<CesiumAsync::IAssetAccessor> m_fallback;
 };
 
 #endif // GODOT_FILE_ASSET_ACCESSOR_H

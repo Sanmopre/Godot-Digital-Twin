@@ -1,5 +1,6 @@
 #include "CesiumGlobe.h"
 #include "Models/CesiumGDTileset.h"
+#include "Utils/AssetManipulation.h"
 #include "glm/ext/vector_double3.hpp"
 #include "godot_cpp/core/math.hpp"
 #include "godot_cpp/variant/vector3.hpp"
@@ -93,61 +94,6 @@ CesiumGeoreference::OriginType CesiumGeoreference::get_origin_type_raw() const {
 
 void CesiumGeoreference::set_origin_type(int type) {
 	this->m_originType = static_cast<OriginType>(type);
-	this->update_frame();
-}
-
-int CesiumGeoreference::get_frame_type() const {
-	return static_cast<int32_t>(this->m_frameType);
-}
-
-void CesiumGeoreference::set_frame_type(int type) {
-	this->m_frameType = static_cast<FrameType>(type);
-	this->update_frame();
-}
-
-void CesiumGeoreference::set_origin_ecef(double x, double y, double z) {
-	glm::dvec3 prevPos = this->m_ecefPosition;
-	this->m_ecefPosition = glm::dvec3(x, y, z);
-	this->move_origin(prevPos);
-}
-
-void CesiumGeoreference::set_origin_lla(double latitudeDeg, double longitudeDeg, double height) {
-	glm::dvec3 prevPos = this->m_ecefPosition;
-	this->update_ecef_with_lla(glm::dvec3(latitudeDeg, longitudeDeg, height));
-	this->move_origin(prevPos);
-}
-
-Basis CesiumGeoreference::get_ecef_to_engine_basis() const {
-	if (this->m_frameType == FrameType::EarthFixed || this->m_originType == OriginType::TrueOrigin) {
-		// Legacy: rotate -90 degrees about X (ECEF Z-up -> engine Y-up)
-		Basis legacy;
-		legacy.rows[0] = Vector3(1, 0, 0);
-		legacy.rows[1] = Vector3(0, 0, 1);
-		legacy.rows[2] = Vector3(0, -1, 0);
-		return legacy;
-	}
-	// East / Up / South at the origin, computed in double precision.
-	// Up is the geodetic (ellipsoid) normal, so "level" matches the terrain and the sky.
-	const glm::dvec3 up = CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(this->m_ecefPosition);
-	glm::dvec3 east = glm::cross(glm::dvec3(0.0, 0.0, 1.0), up);
-	const double eastLength = glm::length(east);
-	east = eastLength > 1e-12 ? east / eastLength : glm::dvec3(0.0, 1.0, 0.0); // at the poles
-	const glm::dvec3 south = glm::cross(east, up);
-	Basis basis;
-	basis.rows[0] = CesiumMathUtils::from_glm_vec3(east);
-	basis.rows[1] = CesiumMathUtils::from_glm_vec3(up);
-	basis.rows[2] = CesiumMathUtils::from_glm_vec3(south);
-	return basis;
-}
-
-void CesiumGeoreference::update_frame() {
-	Basis basis = this->get_ecef_to_engine_basis();
-	basis.scale(Vector3(1, 1, 1) * this->m_scaleFactor);
-	if (this->is_inside_tree()) {
-		this->set_global_transform(Transform3D(basis, Vector3()));
-	} else {
-		this->set_transform(Transform3D(basis, Vector3()));
-	}
 }
 
 double CesiumGeoreference::get_ecef_x() const
@@ -194,7 +140,6 @@ real_t CesiumGeoreference::get_scale_factor() const
 void CesiumGeoreference::set_scale_factor(real_t factor)
 {
 	this->m_scaleFactor = factor;
-	this->update_frame();
 }
 
 const glm::dvec3& CesiumGeoreference::get_ecef_position() const
@@ -206,19 +151,19 @@ const glm::dvec3& CesiumGeoreference::get_ecef_position() const
 void CesiumGeoreference::set_latitude(double lat) {
 	glm::dvec3 lla = this->get_lla();
 	lla.x = lat;
-	this->set_origin_lla(lla.x, lla.y, lla.z);
+	this->update_ecef_with_lla(lla);	
 }
 
 void CesiumGeoreference::set_longitude(double longitude) {
 	glm::dvec3 lla = this->get_lla();
 	lla.y = longitude;
-	this->set_origin_lla(lla.x, lla.y, lla.z);
+	this->update_ecef_with_lla(lla);		
 }
 
 void CesiumGeoreference::set_altitude(double alt) {
 	glm::dvec3 lla = this->get_lla();
 	lla.z = alt;
-	this->set_origin_lla(lla.x, lla.y, lla.z);
+	this->update_ecef_with_lla(lla);
 }
 
 double CesiumGeoreference::get_latitude() const {
@@ -344,12 +289,12 @@ void CesiumGeoreference::update_ecef_with_lla(glm::dvec3 lla) {
 
 void CesiumGeoreference::move_origin(glm::dvec3 previousPosition)
 {
-	// The local horizontal frame follows the origin: one node transform for all tiles
-	this->update_frame();
-	// Tiles keep their ECEF anchor in double precision and are re-placed relative to the origin
-	const glm::dvec3 origin = this->m_originType == OriginType::TrueOrigin ? glm::dvec3(0.0) : this->m_ecefPosition;
+	// Move all the tilesets
+	// const glm::dvec3 prevEnginePos = CesiumMathUtils::ecef_to_engine(previousPosition);
+	const glm::dvec3 currEnginePos = CesiumMathUtils::ecef_to_engine(this->m_ecefPosition);
 	for (Cesium3DTileset* tileset : this->m_trackedTilesets) {
-		tileset->move_origin(origin);
+		// Now we can recalculate the same positions
+		tileset->move_origin(currEnginePos);
 	}
 }
 
@@ -389,7 +334,7 @@ Vector3 CesiumGeoreference::get_normal_at_surface_pos(const EcefVector3& ecef) c
 	const CesiumGeospatial::Ellipsoid& wgs84 = CesiumGeospatial::Ellipsoid::WGS84;
 	glm::dvec3 surfaceNormal = wgs84.geodeticSurfaceNormal(CesiumMathUtils::to_glm_dvec3(ecef));
 	Vector3 gdNormal = CesiumMathUtils::from_glm_vec3(surfaceNormal);
-	gdNormal = this->get_tx_ecef_to_engine().basis.xform(gdNormal).normalized();
+	gdNormal = this->get_initial_tx_ecef_to_engine().xform(gdNormal);
 	return gdNormal;
 }
 
@@ -467,23 +412,11 @@ void CesiumGeoreference::_bind_methods()
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "origin_type", PROPERTY_HINT_ENUM, "Cartographic Origin,True Origin"), "set_origin_type", "get_origin_type");
 	ClassDB::bind_integer_constant(get_class_static(), "OriginType", "CartographicOrigin", static_cast<int32_t>(OriginType::CartographicOrigin));
 	ClassDB::bind_integer_constant(get_class_static(), "OriginType", "TrueOrigin", static_cast<int32_t>(OriginType::TrueOrigin));
-
-	ClassDB::bind_method(D_METHOD("get_frame_type"), &CesiumGeoreference::get_frame_type);
-	ClassDB::bind_method(D_METHOD("set_frame_type", "frame_type"), &CesiumGeoreference::set_frame_type);
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "frame_type", PROPERTY_HINT_ENUM, "Local Horizontal (East-Up-South),Earth Fixed (legacy)"), "set_frame_type", "get_frame_type");
-	ClassDB::bind_integer_constant(get_class_static(), "FrameType", "LocalHorizontal", static_cast<int32_t>(FrameType::LocalHorizontal));
-	ClassDB::bind_integer_constant(get_class_static(), "FrameType", "EarthFixed", static_cast<int32_t>(FrameType::EarthFixed));
-
-	ClassDB::bind_method(D_METHOD("set_origin_ecef", "x", "y", "z"), &CesiumGeoreference::set_origin_ecef);
-	ClassDB::bind_method(D_METHOD("set_origin_lla", "latitude", "longitude", "height"), &CesiumGeoreference::set_origin_lla);
-	ClassDB::bind_method(D_METHOD("get_ecef_to_engine_basis"), &CesiumGeoreference::get_ecef_to_engine_basis);
-	ClassDB::bind_method(D_METHOD("update_frame"), &CesiumGeoreference::update_frame);
 }
 
 void CesiumGeoreference::_enter_tree() {
-	// The transform is derived from the frame type and the origin, whatever the scene saved
-	this->update_frame();
 	this->m_initialOriginTransform = this->get_global_transform();
+	this->set_rotation_degrees(Vector3(-90.0, 0.0, 0.0));
 	this->m_originalEcefPosition = this->m_ecefPosition;
 }
 	

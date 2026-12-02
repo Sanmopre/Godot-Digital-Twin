@@ -2,23 +2,18 @@
 #define GODOT_PREPARE_RENDER_RESOURCES_H
 
 #include "Cesium3DTilesSelection/IPrepareRendererResources.h"
+#include "../Models/CesiumDataSource.h"
+#include "../Utils/BRThreadPool.h"
 #include "CesiumGltf/ImageAsset.h"
 
 class Cesium3DTileset;
-class Cesium3DTile;
-
-/// Main-thread render resources of a tile: the node is referenced by ID, so a
-/// node freed early (e.g. with its tileset) never leaves a dangling pointer.
-struct TileRenderResources {
-	uint64_t nodeId = 0;
-};
 
 class GodotPrepareRenderResources final : public Cesium3DTilesSelection::IPrepareRendererResources {
 public:
-	GodotPrepareRenderResources(Cesium3DTileset* source) : m_tileset(source) {}
-
-	/// The tile node for a tile's main-thread render resources, or nullptr.
-	static Cesium3DTile* get_tile_node(const void* renderResources);
+	GodotPrepareRenderResources(Cesium3DTileset* source) : m_tileset(source) {
+		constexpr size_t physicsMeshLoaderThreadCount = 4;
+		this->m_physicsMeshThread.init(physicsMeshLoaderThreadCount);
+	}
 
 	CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> prepareInLoadThread(
 	  const CesiumAsync::AsyncSystem& asyncSystem,
@@ -95,6 +90,7 @@ public:
 
 private:
 	Cesium3DTileset* m_tileset;
+	BRThreadPool m_physicsMeshThread;
 };
 
 #endif // !GODOT_PREPARE_RENDER_RESOURCES_H

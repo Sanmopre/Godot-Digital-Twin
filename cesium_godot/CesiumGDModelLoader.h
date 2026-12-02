@@ -24,67 +24,9 @@ class MeshInstance3D;
 #include <CesiumGltfReader/GltfReader.h>
 
 
-#include <godot_cpp/classes/image.hpp>
-#include <godot_cpp/variant/packed_color_array.hpp>
-#include <godot_cpp/variant/packed_int32_array.hpp>
-#include <godot_cpp/variant/packed_vector2_array.hpp>
-#include <godot_cpp/variant/packed_vector3_array.hpp>
-#include <memory>
-#include <vector>
-
-/// One Godot surface: every glTF primitive (and GPU instance) that shares a
-/// material and vertex layout, baked into tile-local coordinates.
-struct TileSurfaceData {
-	Mesh::PrimitiveType primitiveType = Mesh::PRIMITIVE_TRIANGLES;
-	int32_t materialIndex = -1; // glTF material, -1 = default material
-	bool hasNormals = false;
-	bool hasUv0 = false;
-	bool hasUv1 = false;
-	bool hasColors = false;
-	PackedVector3Array vertices;
-	PackedVector3Array normals;
-	PackedVector2Array uv0;
-	PackedVector2Array uv1;
-	PackedColorArray colors;
-	PackedInt32Array indices;
-};
-
-/// Material parameters extracted from glTF (plain data, no GPU resources).
-struct TileMaterialData {
-	Color albedo = Color(1, 1, 1, 1); // sRGB
-	int32_t baseColorImage = -1;
-	bool baseColorRepeat = true;
-	float metallic = 0.0f;
-	float roughness = 1.0f;
-	Color emissive = Color(0, 0, 0, 1);
-	int32_t emissiveImage = -1;
-	bool unlit = false;
-	int32_t alphaMode = 0; // 0 opaque, 1 mask, 2 blend
-	float alphaCutoff = 0.5f;
-	bool doubleSided = false;
-};
-
-/// Everything needed to create a tile on the main thread. Built on a worker
-/// thread from a glTF model; contains no RenderingServer resources.
-struct TileBuildData {
-	/// ECEF position the vertices are relative to (vertices use ECEF axes).
-	glm::dvec3 anchorEcef{ 0.0 };
-	std::vector<TileSurfaceData> surfaces;
-	std::vector<TileMaterialData> materials; // indexed like the glTF materials
-	std::vector<Ref<Image>> images; // indexed like the glTF images (null if unused)
-};
-
 class CesiumGDModelLoader {
 public:
-	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
-	/// RTC center, up axis) and bakes every primitive into tile-local float
-	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
-	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform);
-
-	/// Main thread: creates the GPU resources. Godot meshes hold at most 256
-	/// surfaces, so big tiles produce several meshes.
-	/// @param ignoreUnlit Shade materials marked KHR_materials_unlit (e.g. photo-textured terrain) so a day/night cycle can light them.
-	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, bool ignoreUnlit = false);
+	static Ref<ArrayMesh> generate_meshes_from_model(const CesiumGltf::Model& readerResult, Error* error);
 
 	static glm::dmat4 apply_rtc_center(const CesiumGltf::Model& gltf, const glm::dmat4x4& rootTransform);
 

@@ -18,9 +18,13 @@ if (cesium_build_utils.is_extension_target(ARGUMENTS)):
     cesium_build_utils.clone_bindings_repo_if_needed()
 
 cesium_build_utils.clone_native_repo_if_needed()
+cesium_build_utils.clone_lite_html_if_needed()
 
 cesium_build_utils.compile_native(ARGUMENTS)
 
+# Build litehtml from source on macOS (no pre-built binaries available)
+if sys.platform == cesium_build_utils.PLATFORM_MACOS:
+    cesium_build_utils.build_litehtml()
 
 # Godot API version the bindings are generated for. godot-cpp ships the API
 # JSON for every supported version; a GDExtension built for version X loads in

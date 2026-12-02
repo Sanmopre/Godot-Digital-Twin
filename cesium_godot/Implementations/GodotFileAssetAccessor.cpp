@@ -58,6 +58,9 @@ std::shared_ptr<CesiumAsync::IAssetRequest> read_local_file(const std::string& u
 
 } // namespace
 
+GodotFileAssetAccessor::GodotFileAssetAccessor(std::shared_ptr<CesiumAsync::IAssetAccessor> fallback) :
+		m_fallback(std::move(fallback)) {}
+
 bool GodotFileAssetAccessor::is_local_url(const std::string& url) {
 	return starts_with(url, RES_PREFIX) || starts_with(url, USER_PREFIX) || starts_with(url, FILE_PREFIX);
 }
@@ -108,8 +111,7 @@ CesiumAsync::Future<std::shared_ptr<CesiumAsync::IAssetRequest>> GodotFileAssetA
 	const std::string& url,
 	const std::vector<THeader>& headers) {
 	if (!is_local_url(url)) {
-		ERR_PRINT(String("[3D Tiles] Only local tilesets are supported (res://, user://, file:// or an absolute path), got: ") + String::utf8(url.c_str()));
-		return asyncSystem.createResolvedFuture(make_response("GET", url, 404, "text/plain", PackedByteArray()));
+		return this->m_fallback->get(asyncSystem, url, headers);
 	}
 	return asyncSystem.runInWorkerThread([url]() { return read_local_file(url); });
 }
@@ -120,6 +122,9 @@ CesiumAsync::Future<std::shared_ptr<CesiumAsync::IAssetRequest>> GodotFileAssetA
 	const std::string& url,
 	const std::vector<THeader>& headers,
 	const std::span<const std::byte>& contentPayload) {
+	if (!is_local_url(url)) {
+		return this->m_fallback->request(asyncSystem, verb, url, headers, contentPayload);
+	}
 	if (verb == "GET") {
 		return this->get(asyncSystem, url, headers);
 	}
@@ -127,4 +132,5 @@ CesiumAsync::Future<std::shared_ptr<CesiumAsync::IAssetRequest>> GodotFileAssetA
 }
 
 void GodotFileAssetAccessor::tick() noexcept {
+	this->m_fallback->tick();
 }

@@ -7,6 +7,7 @@
 #include "CesiumGeospatial/BoundingRegionWithLooseFittingHeights.h"
 #include "CesiumGeospatial/S2CellBoundingVolume.h"
 #include "CesiumUtility/IntrusivePointer.h"
+#include "Models/CesiumDataSource.h"
 #include "Models/GeoreferencedNode.h"
 #include "glm/ext/matrix_double4x4.hpp"
 #include "glm/ext/vector_double3.hpp"
@@ -22,6 +23,7 @@
 #include "Models/CesiumGlobe.h"
 #define SPDLOG_FMT_EXTERNAL
 
+#include "Models/CesiumGDCreditSystem.h"
 #include "missing_functions.hpp"
 #include "Cesium3DTilesSelection/Tile.h"
 #include "Cesium3DTilesSelection/TileContent.h"
@@ -54,21 +56,28 @@ using namespace godot;
 
 
 #include "Models/Cesium3DTile.h"
+#include "Utils/AssetManipulation.h"
 #include "Cesium3DTilesSelection/Tileset.h"
 #include "Cesium3DTilesSelection/TilesetExternals.h"
-#include "ThreadPoolTaskProcessor.h"
+#include "SimpleTaskProcessor.h"
 #include "../Utils/CesiumMathUtils.h"
+#include "../Implementations/NetworkAssetAccessor.h"
 #include "../Implementations/GodotFileAssetAccessor.h"
 #include "../Implementations/GodotPrepareRenderResources.h"
 #include "Cesium3DTilesContent/registerAllTileContentTypes.h"
 #include "../Utils/CesiumVariantHash.h"
 #include <glm/gtc/quaternion.hpp>
+#include "CesiumGDRasterOverlay.h"
 #include "CesiumAsync/GunzipAssetAccessor.h"
+#include <CesiumAsync/CachingAssetAccessor.h>
+#include "CesiumAsync/SqliteCache.h"
 
 
 static int32_t tileCount = 0;
 
 constexpr real_t LOADING_LIMIT_SECONDS = 5.0;
+constexpr const char* ION_ACCESS_TOKEN_P_NAME = "ion_access_token";
+constexpr const char* ION_ASSET_ID_P_NAME = "ion_asset_id";
 constexpr const char* URL_P_NAME = "url";
 
 constexpr const char* MAXIMUM_SCREEN_SPACE_DESC = "The maximum number of pixels of error when rendering this tileset.\nThis is used to select an appropriate level-of-detail.\n\nWhen a tileset uses the older layer.json / quantized-mesh format rather than 3D Tiles, this value is effectively divided by 8.0.\nSo the default value of 16.0 corresponds to the standard value for quantized-mesh terrain of 2.0";
@@ -195,20 +204,26 @@ Cesium3DTileset::Cesium3DTileset()
 	//Set all the default values for the tileset options that are not exposed to the editor
 	this->m_tilesetConfig->options.mainThreadLoadingTimeLimit = LOADING_LIMIT_SECONDS;
 	this->m_tilesetConfig->options.tileCacheUnloadTimeLimit = LOADING_LIMIT_SECONDS;
-	// Bake KHR_texture_transform into the UVs (the material code ignores it)
-	this->m_tilesetConfig->contentOptions.applyTextureTransform = true;
-	// The texture loader only handles uncompressed pixels: KTX2 textures are
-	// transcoded to RGBA8 (the default targets) until compressed formats are mapped.
+	this->m_tilesetConfig->contentOptions.applyTextureTransform = false;
+	CesiumGltf::SupportedGpuCompressedPixelFormats supportedFormats;
+
+	supportedFormats.ETC1_RGB = true;
+	supportedFormats.BC1_RGB = true;
+	supportedFormats.BC3_RGBA = true;
+	supportedFormats.ASTC_4x4_RGBA = true;
+	supportedFormats.ETC2_EAC_R11 = true;
+	supportedFormats.ETC2_EAC_RG11 = true;
+	supportedFormats.BC7_RGBA = true;
+
+	this->m_tilesetConfig->contentOptions.ktx2TranscodeTargets = { supportedFormats, true };
 
 	this->m_tilesetConfig->options.loadErrorCallback = [=](const Cesium3DTilesSelection::TilesetLoadFailureDetails& failData) {
 		ERR_PRINT(String("Failed to load a given tileset, error: ") + failData.message.c_str());
 	};
 
-	static const bool contentTypesRegistered = [] {
-		Cesium3DTilesContent::registerAllTileContentTypes();
-		return true;
-	}();
-	(void)contentTypesRegistered;
+	this->m_signalingThreadPool.init(5);
+
+	Cesium3DTilesContent::registerAllTileContentTypes();
 }
 
 
@@ -276,36 +291,6 @@ bool Cesium3DTileset::get_forbid_holes() const
 	return this->m_tilesetConfig->options.forbidHoles;
 }
 
-void Cesium3DTileset::set_enable_frustum_culling(bool enable)
-{
-	this->m_tilesetConfig->options.enableFrustumCulling = enable;
-}
-
-bool Cesium3DTileset::get_enable_frustum_culling() const
-{
-	return this->m_tilesetConfig->options.enableFrustumCulling;
-}
-
-void Cesium3DTileset::set_enable_fog_culling(bool enable)
-{
-	this->m_tilesetConfig->options.enableFogCulling = enable;
-}
-
-bool Cesium3DTileset::get_enable_fog_culling() const
-{
-	return this->m_tilesetConfig->options.enableFogCulling;
-}
-
-void Cesium3DTileset::set_maximum_cached_megabytes(int64_t megabytes)
-{
-	this->m_tilesetConfig->options.maximumCachedBytes = megabytes * 1024 * 1024;
-}
-
-int64_t Cesium3DTileset::get_maximum_cached_megabytes() const
-{
-	return this->m_tilesetConfig->options.maximumCachedBytes / (1024 * 1024);
-}
-
 void Cesium3DTileset::set_url(const String& url)
 {
 	//Assert the source
@@ -329,14 +314,25 @@ bool Cesium3DTileset::get_generate_missing_normals_smooth() const
 	return this->m_tilesetConfig->contentOptions.generateMissingNormalsSmooth;
 }
 
-void Cesium3DTileset::set_ignore_khr_materials_unlit(bool ignore)
+int Cesium3DTileset::get_data_source() const
 {
-	this->m_ignoreKhrMaterialsUnlit = ignore;
+	return static_cast<int>(this->m_selectedDataSource);
 }
 
-bool Cesium3DTileset::get_ignore_khr_materials_unlit() const
+void Cesium3DTileset::set_data_source(int data_source)
 {
-	return this->m_ignoreKhrMaterialsUnlit;
+	this->m_selectedDataSource = static_cast<CesiumDataSource>(data_source);
+	this->notify_property_list_changed();
+}
+
+void Cesium3DTileset::set_ion_asset_id(int64_t id)
+{
+	this->m_cesiumIonAssetId = id;
+}
+
+int64_t Cesium3DTileset::get_ion_asset_id() const
+{
+	return this->m_cesiumIonAssetId;
 }
 
 void Cesium3DTileset::set_create_physics_meshes(bool shouldCreate)
@@ -420,6 +416,12 @@ bool Cesium3DTileset::is_initial_loading_finished() const
 	return this->m_initialLoadingFinished;
 }
 
+void Cesium3DTileset::add_overlay(CesiumIonRasterOverlay* overlay)
+{
+	if (overlay == nullptr) return;
+	this->m_activeTileset->getOverlays().add(overlay->get_overlay_instance());
+}
+
 void Cesium3DTileset::free_tile(Cesium3DTile* tileInstance, uint64_t tileHash) {
 	if (tileInstance == nullptr) {
 		return;
@@ -437,14 +439,15 @@ bool Cesium3DTileset::is_georeferenced(CesiumGeoreference** outRef) const
 	//Check if the parent is of type CesiumGDGeoreference
 	Node3D* parent = this->get_parent_node_3d();
 	*outRef = Object::cast_to<CesiumGeoreference>(parent);
-	if (*outRef == nullptr) {
-		return false;
-	}
 	return (*outRef)->get_origin_type() == static_cast<int32_t>(CesiumGeoreference::OriginType::CartographicOrigin);
 }
 
 
-void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
+void Cesium3DTileset::move_origin(const glm::dvec3& enginePos) {
+	// On true origin, this is a no-op, so, we better save those CPU cycles
+	if (this->m_georeference->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
+		return;
+	}
 	// Get all tiles
 	int32_t childCount = this->get_child_count();
 	for(int32_t i = 0; i < childCount; i++) {
@@ -453,7 +456,7 @@ void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
 		if (currMesh == nullptr) {
 			continue;
 		}
-		currMesh->apply_position_on_globe(ecefOrigin);
+		currMesh->apply_position_on_globe(enginePos);
 	}
 }
 
@@ -469,36 +472,75 @@ void Cesium3DTileset::recreate_tileset()
 void Cesium3DTileset::load_tileset()
 {	
 	//Get the options to read the tileset and then load it into memory
-	Cesium3DTilesSelection::TilesetOptions options = this->m_tilesetConfig->options;
-	options.contentOptions = this->m_tilesetConfig->contentOptions;
+	const Cesium3DTilesSelection::TilesetOptions& options = this->m_tilesetConfig->options;
+	const Cesium3DTilesSelection::TilesetContentOptions& contentOptions = this->m_tilesetConfig->contentOptions;
 
-	// Accepts res://, user://, file:// and absolute paths
-	const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
-	if (url.is_empty()) {
-		ERR_PRINT("[3D Tiles] Cesium3DTileset has no url set");
-		return;
+	if (this->m_selectedDataSource == CesiumDataSource::FromCesiumIon) {
+		const String& token = CesiumGDConfig::get_singleton(this)->get_access_token();
+		this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
+			this->create_tileset_externals(),
+			this->m_cesiumIonAssetId,
+			token.utf8().get_data(),
+			options
+		);
 	}
-	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
-		this->create_tileset_externals(),
-		url.utf8().get_data(),
-		options
-	);
+	//Else this is coming from a URL
+	else {
+		// Accept res://, user://, absolute paths and file:// as well as http(s)
+		const String url = GodotFileAssetAccessor::normalize_local_url(this->m_url);
+		if (url.is_empty()) {
+			ERR_PRINT("[3D Tiles] Cesium3DTileset has data_source = From Url but no url set");
+		}
+		this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
+			this->create_tileset_externals(),
+			url.utf8().get_data(),
+			options
+		);
+	}
+
+	int32_t childCount = this->get_child_count();
+	for (int32_t i = 0; i < childCount; i++)
+	{
+		Node* currChild = this->get_child(i);
+		CesiumIonRasterOverlay* overlay = Object::cast_to<CesiumIonRasterOverlay>(currChild);
+		if (overlay == nullptr) continue;
+		overlay->add_to_tileset(this);
+	}
+
 }
 
 Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externals()
 {
-	// Local files only (no HTTP stack, no request cache); gzip-compressed content is supported
-	auto fileAccessor = std::make_shared<GodotFileAssetAccessor>();
-	auto gunzipAccessor = std::make_shared<CesiumAsync::GunzipAssetAccessor>(fileAccessor);
+	const String cachePath = "user://cache";
+	Ref<DirAccess> userAccess = DirAccess::open("user://");
+	Error err = userAccess->make_dir_recursive(cachePath);
+	if (err != Error::OK) {
+		ERR_PRINT("Could not create / use temporary cache path!");
+	}
+	String globalCachePath = ProjectSettings::get_singleton()->globalize_path(cachePath) + "/cesium-request-cache.sqlite";
+	constexpr int32_t requestsPerCachePrune = 10000;
+	constexpr uint64_t maxItems = 4096 * 5;
 
-	auto taskProcessor = ThreadPoolTaskProcessor::shared();
+	auto cache = std::make_shared<CesiumAsync::SqliteCache>(spdlog::default_logger(), globalCachePath.utf8().get_data(), maxItems);
+	auto simpleAccessor = std::make_shared<NetworkAssetAccessor>();
+	auto cachedAccessor = std::make_shared<CesiumAsync::CachingAssetAccessor>(spdlog::default_logger(), simpleAccessor, cache, requestsPerCachePrune);
+	// Local files (res://, user://, file://) bypass the network and the cache
+	auto localOrNetworkAccessor = std::make_shared<GodotFileAssetAccessor>(cachedAccessor);
+	auto gunzipAccessor = std::make_shared<CesiumAsync::GunzipAssetAccessor>(
+		localOrNetworkAccessor
+	);
+	
+	auto taskProcessor = std::make_shared<SimpleTaskProcessor>();
 	CesiumAsync::AsyncSystem asyncSystem(taskProcessor);
 	auto renderResourcesProvider = std::make_shared<GodotPrepareRenderResources>(this);
-
+	auto creditSystem = std::make_shared<CesiumUtility::CreditSystem>();
+	CesiumGDCreditSystem::get_singleton(this)->add_credit_system(creditSystem);
+	
 	Cesium3DTilesSelection::TilesetExternals result {
 		gunzipAccessor,
 		renderResourcesProvider,
-		asyncSystem
+		asyncSystem,
+		creditSystem
 	};
 	return result;
 }
@@ -521,7 +563,7 @@ void Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& ti
 	if (renderContent == nullptr) {
 		return;
 	}
-	Cesium3DTile* foundNode = GodotPrepareRenderResources::get_tile_node(renderContent->getRenderResources());
+	Cesium3DTile* foundNode = static_cast<Cesium3DTile*>(renderContent->getRenderResources());
 	if (foundNode == nullptr) return;
 	
 	if (this->m_createPhysicsMeshes) {
@@ -560,7 +602,7 @@ void Cesium3DTileset::despawn_tile(const Cesium3DTilesSelection::Tile& tile)
 	}
 	const Cesium3DTilesSelection::TileRenderContent* renderContent = tile.getContent().getRenderContent();
 	if (renderContent == nullptr) return;
-	Cesium3DTile* foundNode = GodotPrepareRenderResources::get_tile_node(renderContent->getRenderResources());
+	Cesium3DTile* foundNode = static_cast<Cesium3DTile*>(renderContent->getRenderResources());
 	if (foundNode == nullptr) return;
 	if (!foundNode->is_inside_tree()) return;
 	foundNode->hide();
@@ -597,12 +639,15 @@ void Cesium3DTileset::process_tile_chunk(const std::vector<Cesium3DTilesSelectio
 
 
 void Cesium3DTileset::register_tile(Cesium3DTile *instance, size_t hash) {
-	// Streamed content never gets an owner, so it is not saved into scenes
 	this->add_child(instance, false);
+	instance->set_owner(this);
 	tileCount++;
-	const bool trueOrigin = this->m_georeference == nullptr ||
-			this->m_georeference->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin;
-	instance->apply_position_on_globe(trueOrigin ? glm::dvec3(0.0) : this->m_georeference->get_ecef_position());
+	if (this->m_georeference->get_origin_type_raw() == CesiumGeoreference::OriginType::TrueOrigin) {
+		return;
+	}
+	const glm::dvec3& ecefOrigin = this->m_georeference->get_ecef_position();
+	const glm::dvec3 engineOrigin = CesiumMathUtils::ecef_to_engine(ecefOrigin);
+	instance->apply_position_on_globe(engineOrigin);
 }
 
 
@@ -642,18 +687,6 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_forbid_holes"), &Cesium3DTileset::get_forbid_holes);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "forbid_holes", PROPERTY_HINT_NONE, FORBID_HOLES_DESC), "set_forbid_holes", "get_forbid_holes");
 
-	ClassDB::bind_method(D_METHOD("set_enable_frustum_culling", "enable"), &Cesium3DTileset::set_enable_frustum_culling);
-	ClassDB::bind_method(D_METHOD("get_enable_frustum_culling"), &Cesium3DTileset::get_enable_frustum_culling);
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_frustum_culling"), "set_enable_frustum_culling", "get_enable_frustum_culling");
-
-	ClassDB::bind_method(D_METHOD("set_enable_fog_culling", "enable"), &Cesium3DTileset::set_enable_fog_culling);
-	ClassDB::bind_method(D_METHOD("get_enable_fog_culling"), &Cesium3DTileset::get_enable_fog_culling);
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enable_fog_culling"), "set_enable_fog_culling", "get_enable_fog_culling");
-
-	ClassDB::bind_method(D_METHOD("set_maximum_cached_megabytes", "megabytes"), &Cesium3DTileset::set_maximum_cached_megabytes);
-	ClassDB::bind_method(D_METHOD("get_maximum_cached_megabytes"), &Cesium3DTileset::get_maximum_cached_megabytes);
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "maximum_cached_megabytes"), "set_maximum_cached_megabytes", "get_maximum_cached_megabytes");
-
 	ClassDB::bind_method(D_METHOD("set_generate_missing_normals_smooth", "shouldGenerate"), &Cesium3DTileset::set_generate_missing_normals_smooth);
 	ClassDB::bind_method(D_METHOD("get_generate_missing_normals_smooth"), &Cesium3DTileset::get_generate_missing_normals_smooth);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "generate_missing_normals_smooth", PROPERTY_HINT_NONE, GENERATE_MISSING_NORMALS_DESC), "set_generate_missing_normals_smooth", "get_generate_missing_normals_smooth");
@@ -662,14 +695,22 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_create_physics_meshes"), &Cesium3DTileset::get_create_physics_meshes);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "create_physics_meshes"), "set_create_physics_meshes", "get_create_physics_meshes");
 
-	ClassDB::bind_method(D_METHOD("set_ignore_khr_materials_unlit", "ignore"), &Cesium3DTileset::set_ignore_khr_materials_unlit);
-	ClassDB::bind_method(D_METHOD("get_ignore_khr_materials_unlit"), &Cesium3DTileset::get_ignore_khr_materials_unlit);
-	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ignore_khr_materials_unlit", PROPERTY_HINT_NONE, "Light materials marked unlit (photo-textured terrain, photogrammetry) so they follow the sun and a day/night cycle. Combine with generate_missing_normals_smooth."), "set_ignore_khr_materials_unlit", "get_ignore_khr_materials_unlit");
+	ClassDB::bind_method(D_METHOD("get_data_source"), &Cesium3DTileset::get_data_source);
+	ClassDB::bind_method(D_METHOD("set_data_source", "data_source"), &Cesium3DTileset::set_data_source);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "data_source", PROPERTY_HINT_ENUM, "From Cesium Ion,From Url"), "set_data_source", "get_data_source");
+	ClassDB::bind_integer_constant(get_class_static(), "CesiumDataSource", "FromCesiumIon", static_cast<int32_t>(CesiumDataSource::FromCesiumIon));
+	ClassDB::bind_integer_constant(get_class_static(), "CesiumDataSource", "FromUrl", static_cast<int32_t>(CesiumDataSource::FromUrl));
+	
 
 	ClassDB::bind_method(D_METHOD("set_url", URL_P_NAME), &Cesium3DTileset::set_url);
 	
 	ClassDB::bind_method(D_METHOD("get_url"), &Cesium3DTileset::get_url);
-	ADD_PROPERTY(PropertyInfo(Variant::STRING, "url", PROPERTY_HINT_GLOBAL_FILE, "*.json"), "set_url", "get_url");
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "url"), "set_url", "get_url");
+
+	ClassDB::bind_method(D_METHOD("set_ion_asset_id", ION_ASSET_ID_P_NAME), &Cesium3DTileset::set_ion_asset_id);
+	ClassDB::bind_method(D_METHOD("get_ion_asset_id"), &Cesium3DTileset::get_ion_asset_id);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "ion_asset_id"), "set_ion_asset_id", "get_ion_asset_id");
+
 
 	ClassDB::bind_method(D_METHOD("set_show_hierarchy", "showHierarchy"), &Cesium3DTileset::set_show_hierarchy);
 	ClassDB::bind_method(D_METHOD("get_show_hierarchy"), &Cesium3DTileset::get_show_hierarchy);
@@ -694,27 +735,92 @@ void Cesium3DTileset::_bind_methods()
 
 }
 
+void Cesium3DTileset::_get_property_list(List<PropertyInfo>* properties) const
+{
+	#if defined(CESIUM_GD_MODULE)
+	for (int32_t i = 0; i < properties->size(); i++) {
+		PropertyInfo& propertyRef = properties->get(i);
+	#elif defined(CESIUM_GD_EXT)
+	for (auto it = properties->begin(); it != properties->end(); ++it) {
+		PropertyInfo& propertyRef = *it;
+	#endif
+		propertyRef.usage = this->update_property_usage_flags(propertyRef);
+	}
+}
+
+
+uint32_t Cesium3DTileset::update_property_usage_flags(const PropertyInfo& propertyRef) const
+{	
+	const String urlNameProp = "url";
+	const String assetIdNameProp = "ion_asset_id";
+	
+	if (propertyRef.name == urlNameProp) {
+		return this->m_selectedDataSource == CesiumDataSource::FromCesiumIon ? PROPERTY_USAGE_READ_ONLY : PROPERTY_USAGE_DEFAULT;
+	}
+	if (propertyRef.name == assetIdNameProp) {
+		return this->m_selectedDataSource == CesiumDataSource::FromCesiumIon ? PROPERTY_USAGE_DEFAULT : PROPERTY_USAGE_READ_ONLY;
+	}
+	return propertyRef.usage;
+}
+
+bool Cesium3DTileset::_set(const StringName& p_name, const Variant& p_property)
+{
+	if (p_name == StringName(URL_P_NAME)) {
+		this->set_url(p_property);
+		return true;
+	}
+	if (p_name == StringName(ION_ASSET_ID_P_NAME)) {
+		this->set_ion_asset_id(p_property);
+		return true;
+	}
+	return false;
+}
+
+bool Cesium3DTileset::_get(const StringName& p_name, Variant& r_property) const
+{
+	if (p_name == StringName(URL_P_NAME)) {
+		r_property = this->get_url();
+		return true;
+	}
+	if (p_name == StringName(ION_ASSET_ID_P_NAME)) {
+		r_property = this->get_ion_asset_id();
+		return true;
+	}
+
+	return false;
+}
+
+
+void Cesium3DTileset::_ready() {
+	if (!is_editor_mode()) return;
+	Node* root = this->get_tree()->get_root();
+	Camera3D* foundCamera = Godot3DTiles::AssetManipulation::find_georef_cam(root);
+	if (foundCamera == nullptr) {
+		WARN_PRINT("Could not find a Cesium Dynamic camera, try adding it manually in the Cesium Ion Panel");
+		return;
+	}
+	Godot3DTiles::AssetManipulation::update_camera_tilesets(foundCamera);
+}
+
+
 CesiumGeoreference* Cesium3DTileset::get_georeference_node() const {
 	return this->m_georeference;
 }
 
 void Cesium3DTileset::_enter_tree() {
-	this->m_georeference = nullptr;
-	this->is_georeferenced(&this->m_georeference);
-	// Tileset space is ECEF-aligned (tiles are ECEF offsets from the origin) and the
-	// georeference parent carries the rotation. Older scenes saved a +90 X rotation here.
-	if (this->m_georeference != nullptr) {
-		this->set_transform(Transform3D());
+	if (!is_editor_mode()) {
+		// TODO: Replace this, it's bad code lol
+		this->is_georeferenced(&this->m_georeference);
+		return;
 	}
+	CesiumGeoreference* globe = Godot3DTiles::AssetManipulation::find_or_create_globe(this);
+	if (globe == nullptr) {
+		return;
+	}
+	//Parent to the globe
+	this->m_georeference = globe;
+	this->reparent(globe, true);
+	this->set_rotation_degrees(Vector3(90.0, 0.0, 0.0));
+	this->set_owner(globe->get_parent_node_3d());
 }
 
-PackedStringArray Cesium3DTileset::_get_configuration_warnings() const {
-	PackedStringArray warnings;
-	if (Object::cast_to<CesiumGeoreference>(this->get_parent_node_3d()) == nullptr) {
-		warnings.push_back("Cesium3DTileset must be a child of a CesiumGeoreference.");
-	}
-	if (this->m_url.strip_edges().is_empty()) {
-		warnings.push_back("Set \"url\" to a local tileset.json (res://, user://, or an absolute path).");
-	}
-	return warnings;
-}

@@ -3,10 +3,10 @@
 
 entry_symbol = "test_cesium_init"
 
-; Built against the Godot 4.7 extension API (godot-cpp api_version=4.7, see SConstruct.py).
+# Built against the Godot 4.7 extension API (godot-cpp api_version=4.7, see SConstruct.py).
 compatibility_minimum = "4.7"
-; Hot reload stays off for now: the extension keeps static singletons and
-; worker threads that do not survive a library reload yet (see planning.md 4.1).
+# Hot reload stays off for now: the extension keeps static singletons and
+# worker threads that do not survive a library reload yet (see planning.md 4.1).
 reloadable = false
 
 [libraries]
@@ -21,5 +21,6 @@ macos.release.arm64 = "res://addons/cesium_godot/lib/libGodot3DTiles.macos.templ
 [icons]
 CesiumGeoreference = "res://addons/cesium_godot/resources/icons/globe.svg"
 Cesium3DTileset = "res://addons/cesium_godot/resources/icons/box.svg"
+CesiumIonRasterOverlay = "res://addons/cesium_godot/resources/icons/image.svg"
 CesiumDynamicCam = "res://addons/cesium_godot/resources/icons/video.svg"
 CesiumOrbitCam = "res://addons/cesium_godot/resources/icons/orbit.svg"

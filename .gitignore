@@ -49,6 +49,3 @@ godot3dtiles/**/*.import
 # Local Python env with build tools (scons, cmake, ninja, pkgconf)
 .venv/
 .sconsign*.dblite
-
-# Build logs
-*.log
