@@ -223,12 +223,42 @@ private:
 		else if constexpr (CesiumGltf::IsMetadataArray<ValueType>::value) {
 			// TODO: Make an array here
 			// result = this->make_array_type(nativeValue);
-			WARN_PRINT("The metadata array type is not yet implemented.");
+			// Warn once per array type, not once per tile
+			static bool warned = false;
+			if (!warned) {
+				warned = true;
+				WARN_PRINT("The metadata array type is not yet implemented.");
+			}
 		}
 		else if constexpr (CesiumGltf::IsMetadataVecN<ValueType>::value) {
-			//constexpr glm::length_t length = T::length();
-			//*result = this->make_vector_type(nativeValue);
-			WARN_PRINT("The metadata vector type is not yet implemented.");
+			// Like scalars, only the first row is read
+			auto data_value = nativeValue.get(0);
+			if (data_value && data_value.has_value()) {
+				const ValueType& v = *data_value;
+				using Component = typename ValueType::value_type;
+				constexpr glm::length_t length = ValueType::length();
+				if constexpr (std::is_floating_point_v<Component>) {
+					result->componentType = std::is_same_v<Component, double> ? EComponentType::Float64 : EComponentType::Float32;
+					if constexpr (length == 2) {
+						result->data = Variant(Vector2(v[0], v[1]));
+					} else if constexpr (length == 3) {
+						result->data = Variant(Vector3(v[0], v[1], v[2]));
+					} else {
+						result->data = Variant(Vector4(v[0], v[1], v[2], v[3]));
+					}
+				} else {
+					// Integer components: Vector*i holds int32, wider values are truncated
+					result->componentType = std::is_unsigned_v<Component> ? EComponentType::Uint32 : EComponentType::Int32;
+					if constexpr (length == 2) {
+						result->data = Variant(Vector2i(int32_t(v[0]), int32_t(v[1])));
+					} else if constexpr (length == 3) {
+						result->data = Variant(Vector3i(int32_t(v[0]), int32_t(v[1]), int32_t(v[2])));
+					} else {
+						result->data = Variant(Vector4i(int32_t(v[0]), int32_t(v[1]), int32_t(v[2]), int32_t(v[3])));
+					}
+				}
+				result->propertyType = length == 2 ? EPropertyType::Vec2 : (length == 3 ? EPropertyType::Vec3 : EPropertyType::Vec4);
+			}
 		}
 		else if constexpr (CesiumGltf::IsMetadataBoolean<ValueType>::value) {
 			auto data_value = nativeValue.get(0);

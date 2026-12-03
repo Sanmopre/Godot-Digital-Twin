@@ -39,6 +39,7 @@
 #include <godot_cpp/classes/collision_shape3d.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/classes/scene_tree.hpp>
+#include <godot_cpp/core/print_string.hpp>
 using namespace godot;
 #elif defined(CESIUM_GD_MODULE)
 #include "scene/3d/mesh_instance_3d.h"
@@ -402,6 +403,19 @@ void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
 
 	const Cesium3DTilesSelection::ViewUpdateResult& updateResult = this->m_activeTileset->updateViewGroup(this->m_activeTileset->getDefaultViewGroup(), { currentViewState });
 	this->m_activeTileset->loadTiles();
+
+	// With --verbose, report what the traversal did whenever it changes. Explains
+	// "tiles 0 / 0" (e.g. camera too far away for anything to be selected).
+	const uint32_t rendered = static_cast<uint32_t>(updateResult.tilesToRenderThisFrame.size());
+	if (rendered != m_lastStats[0] || updateResult.tilesVisited != m_lastStats[1] || updateResult.tilesCulled != m_lastStats[2]) {
+		m_lastStats[0] = rendered;
+		m_lastStats[1] = updateResult.tilesVisited;
+		m_lastStats[2] = updateResult.tilesCulled;
+		print_verbose(String("[Cesium3DTileset] ") + get_name() + ": render " + String::num_int64(rendered) +
+				", visited " + String::num_int64(updateResult.tilesVisited) +
+				", culled " + String::num_int64(updateResult.tilesCulled) +
+				", load queue " + String::num_int64(updateResult.workerThreadTileLoadQueueLength + updateResult.mainThreadTileLoadQueueLength));
+	}
 
 	for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesToRenderThisFrame) {
 		this->render_tile_as_node(*tile);

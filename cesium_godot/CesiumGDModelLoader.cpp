@@ -392,6 +392,53 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 	return material;
 }
 
+// Reads COLOR_0 (VEC3/VEC4; FLOAT, or normalized UNSIGNED_BYTE / UNSIGNED_SHORT)
+// into linear colors. Leaves `out` empty if the accessor is unsupported or invalid.
+template <typename T>
+bool read_colors_as(const Model& model, const Accessor& accessor, int64_t vertexCount, double scale, std::vector<Color>& out) {
+	if (accessor.type == Accessor::Type::VEC4) {
+		AccessorView<AccessorTypes::VEC4<T>> view(model, accessor);
+		if (view.status() != AccessorViewStatus::Valid || view.size() != vertexCount) {
+			return false;
+		}
+		out.resize(vertexCount);
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const auto& c = view[i].value;
+			out[i] = Color(c[0] * scale, c[1] * scale, c[2] * scale, c[3] * scale);
+		}
+		return true;
+	}
+	if (accessor.type == Accessor::Type::VEC3) {
+		AccessorView<AccessorTypes::VEC3<T>> view(model, accessor);
+		if (view.status() != AccessorViewStatus::Valid || view.size() != vertexCount) {
+			return false;
+		}
+		out.resize(vertexCount);
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const auto& c = view[i].value;
+			out[i] = Color(c[0] * scale, c[1] * scale, c[2] * scale, 1.0);
+		}
+		return true;
+	}
+	return false;
+}
+
+void read_vertex_colors(const Model& model, const Accessor& accessor, int64_t vertexCount, std::vector<Color>& out) {
+	switch (accessor.componentType) {
+		case Accessor::ComponentType::FLOAT:
+			read_colors_as<float>(model, accessor, vertexCount, 1.0, out);
+			break;
+		case Accessor::ComponentType::UNSIGNED_BYTE:
+			read_colors_as<uint8_t>(model, accessor, vertexCount, 1.0 / 255.0, out);
+			break;
+		case Accessor::ComponentType::UNSIGNED_SHORT:
+			read_colors_as<uint16_t>(model, accessor, vertexCount, 1.0 / 65535.0, out);
+			break;
+		default:
+			break;
+	}
+}
+
 struct PrimitiveInstance {
 	const MeshPrimitive* primitive;
 	glm::dmat4 transform; // glTF local -> ECEF
@@ -489,21 +536,17 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
 		const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
 				std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
-		std::optional<AccessorView<AccessorTypes::VEC4<float>>> colors4;
-		std::optional<AccessorView<AccessorTypes::VEC3<float>>> colors3;
+		// COLOR_0 is linear in glTF. Godot treats vertex colors as linear too
+		// (unless FLAG_SRGB_VERTEX_COLOR is set), so pass them through unchanged.
+		std::vector<Color> colors;
 		auto colorIt = primitive.attributes.find("COLOR_0");
 		if (colorIt != primitive.attributes.end()) {
 			const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
-			if (accessor != nullptr && accessor->componentType == Accessor::ComponentType::FLOAT) {
-				if (accessor->type == Accessor::Type::VEC4) {
-					colors4.emplace(model, *accessor);
-				} else if (accessor->type == Accessor::Type::VEC3) {
-					colors3.emplace(model, *accessor);
-				}
+			if (accessor != nullptr) {
+				read_vertex_colors(model, *accessor, vertexCount, colors);
 			}
 		}
-		const bool hasColors = (colors4 && colors4->status() == AccessorViewStatus::Valid && colors4->size() == vertexCount) ||
-				(colors3 && colors3->status() == AccessorViewStatus::Valid && colors3->size() == vertexCount);
+		const bool hasColors = !colors.empty();
 
 		const Mesh::PrimitiveType primitiveType = godot_primitive_type(primitive.mode);
 		const int32_t materialIndex = primitive.material >= 0 && primitive.material < static_cast<int32_t>(model.materials.size()) ? primitive.material : -1;
@@ -570,16 +613,7 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 			surface->colors.resize(baseVertex + vertexCount);
 			Color* outColors = surface->colors.ptrw() + baseVertex;
 			for (int64_t i = 0; i < vertexCount; ++i) {
-				// Vertex colors are linear in glTF; Godot vertex colors are sRGB
-				if (colors4) {
-					const auto& c = (*colors4)[i].value;
-					Color color = Color(c[0], c[1], c[2]).linear_to_srgb();
-					color.a = c[3];
-					outColors[i] = color;
-				} else {
-					const auto& c = (*colors3)[i].value;
-					outColors[i] = Color(c[0], c[1], c[2]).linear_to_srgb();
-				}
+				outColors[i] = colors[i];
 			}
 		}
 

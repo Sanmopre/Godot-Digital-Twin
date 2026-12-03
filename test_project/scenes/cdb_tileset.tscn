@@ -38,13 +38,18 @@ script = ExtResource("1_5vhl0")
 read_command_line = true
 
 [node name="CesiumGeoreference" type="CesiumGeoreference" parent="." unique_id=276620821]
-transform = Transform3D(0.96475327, -0.26315615, 0, -0.2023653, -0.74188864, 0.63925695, -0.16822441, -0.61672527, -0.7689932, 0, 0, 0)
+ecefX = 4832379.114001736
+ecefY = -326049.4023393992
+ecefZ = 4139534.605131861
+latitude = 40.71000000000591
+longitude = -3.8600000000000008
+transform = Transform3D(0.06731876, 0.9977315, 0, 0.7563002, -0.05102895, 0.6522316, 0.650752, -0.043907423, -0.75801975, 0, 0, 0)
 
 [node name="LocalTileset" type="Cesium3DTileset" parent="CesiumGeoreference" unique_id=1395783027]
 generate_missing_normals_smooth = true
 create_physics_meshes = false
 ignore_khr_materials_unlit = true
-url = "C:/Users/molin/OneDrive/Desktop/database/output/tileset.json"
+url = "C:/Repos/spain_tileset_generator/tiles/manzanares/tileset.json"
 
 [node name="CelestialLights" type="Node" parent="." unique_id=560078949 node_paths=PackedStringArray("clock", "georeference", "sun_light", "moon_light", "atmosphere")]
 script = ExtResource("2_mhw11")
@@ -72,3 +77,6 @@ far = 3000000.0
 script = ExtResource("6_ourjv")
 georeference = NodePath("../CesiumGeoreference")
 tilesets = [NodePath("../CesiumGeoreference/LocalTileset")]
+latitude = 40.71
+longitude = -3.86
+height = 1800.0

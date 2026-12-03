@@ -161,6 +161,9 @@ private:
 
 	bool m_showHierarchy = false;
 
+	// Last reported traversal stats: rendered, visited, culled
+	uint32_t m_lastStats[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+
 
 	CesiumGeoreference* m_georeference = nullptr;
 
