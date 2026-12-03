@@ -12,6 +12,7 @@ extends Node
 ##   from the illuminance at the camera, so day, twilight and night all land in the display
 ##   range (and in the 16-bit colour buffer) while nights still read darker than days.
 ## - Provides the light colours and intensities for CelestialLights.
+## - Weather: rain, hail or snow particles around the cameras (a Precipitation child).
 ##
 ## Requires the CesiumGeoreference to use the local East-Up-South frame with the camera
 ## at the origin (GeoFlyCamera does this), so that "up" at the camera is +Y.
@@ -78,6 +79,18 @@ const TWILIGHT_LOG_LUX := [[-18.0, -3.3], [-15.0, -3.0], [-12.0, -2.1], [-10.0, 
 ## Maximum ray-march steps per pixel.
 @export_range(4, 64) var aerial_perspective_max_steps := 16
 
+@export_group("Weather")
+## Precipitation shown around the cameras (particles only: the ground is not affected).
+@export var precipitation := Precipitation.Type.NONE
+## 0 = none, 1 = heavy.
+@export_range(0.0, 1.0) var precipitation_intensity := 0.7
+## Wind speed (m/s) carrying the precipitation.
+@export_range(0.0, 60.0) var wind_speed := 0.0
+## Direction the wind blows from (degrees clockwise from north, as in weather reports).
+@export_range(0.0, 360.0) var wind_direction := 0.0
+## Multiplies the precipitation particle counts (density / performance).
+@export_range(0.1, 2.0) var precipitation_particle_scale := 1.0
+
 var bottom_radius_km := 6360.0
 var camera_radius_km := 6361.0
 ## Current pre-exposure: display units per lux.
@@ -112,6 +125,7 @@ var _ground_t_table := PackedFloat32Array()
 const _GROUND_T_SIZE := 64
 const _GROUND_T_MIN_MU := -0.3
 var _star_flux_scale := 1.0
+var _precipitation: Precipitation
 
 
 func _ready() -> void:
@@ -121,6 +135,12 @@ func _ready() -> void:
 		parameters = AtmosphereParameters.new()
 	if celestial_lights == null:
 		celestial_lights = get_tree().get_first_node_in_group(&"celestial_lights") as CelestialLights
+	_precipitation = Precipitation.new()
+	_precipitation.name = "Precipitation"
+	if celestial_lights != null:
+		_precipitation.georeference = celestial_lights.georeference
+	add_child(_precipitation)
+	_update_weather()
 	_rd = RenderingServer.get_rendering_device()
 	if _rd == null:
 		# Headless runs and the Compatibility renderer have no RenderingDevice
@@ -191,7 +211,23 @@ func get_luminance_scale() -> float:
 	return PI * sun_illuminance_lux * exposure
 
 
+## The Precipitation node driven by the Weather settings.
+func get_precipitation() -> Precipitation:
+	return _precipitation
+
+
+func _update_weather() -> void:
+	if _precipitation == null:
+		return
+	_precipitation.type = precipitation
+	_precipitation.intensity = precipitation_intensity
+	_precipitation.wind_speed = wind_speed
+	_precipitation.wind_from_deg = wind_direction
+	_precipitation.particle_scale = precipitation_particle_scale
+
+
 func _process(delta: float) -> void:
+	_update_weather()
 	if not _active or celestial_lights == null:
 		return
 	var lat := celestial_lights.observer_latitude
