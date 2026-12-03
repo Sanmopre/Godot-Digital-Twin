@@ -1,29 +1,27 @@
+# Godot Digital Twin
 
-# 3D Tiles for Godot
+A Godot 4.7 GDExtension and addon for building digital twins of real places: streaming large georeferenced terrain, buildings and vegetation from local tilesets, placed on the real globe with double-precision coordinates, under a physically based sky with the real sun, moon, stars and volumetric clouds for any date, time and place.
 
-A Godot 4 extension that integrates Cesium 3D Tiles capabilities into Godot Engine through GDExtension.
+## What it does
 
-## 3D Tiles and the 3D Geospatial Ecosystem
-3D Tiles for Godot streams real-world 3D content such as high-resolution photogrammetry, terrain, imagery, and 3D buildings from Cesium Ion and other sources available as optional commercial subscriptions. The plugin includes Cesium Ion integration for instant access to global high-resolution 3D content ready for runtime streaming. Cesium ion users can also leverage cloud-based 3D tiling pipelines to create end-to-end workflows to transform massive heterogenous content into semantically-rich 3D Tiles, ready for streaming to the Godot Engine.
-
-3D Tiles for Godot supports cloud and private network content and services based on open standards and APIs. You are free to use any combination of supported content sources, standards, APIs with 3D Tiles for Godot.
-
-## Godot Engine Integration
-3D Tiles for Godot is tightly integrated with the Godot Engine making it possible to visualize and interact with real-world content in editor and at runtime. The plugin also has support for Godot physics, collisions, and character interaction. 
-
-Leverage decades worth of cutting-edge advancements from the 3D Tiles standard to create cohesive, interactive, and realistic simulations and applications.
+- **Local geospatial tilesets.** Loads `tileset.json` tilesets (CDB exports, photogrammetry, city models) from `res://`, `user://` or any path on disk, with level-of-detail selection, worker-thread loading, vertex colours and per-feature metadata.
+- **Globe-accurate placement.** A georeference keeps the world origin at the camera, so content stays precise anywhere on Earth.
+- **GeoCamera.** A fly camera that stores its position as latitude / longitude / height.
+- **Atmosphere.** Physically based sky, haze over distant terrain, sunsets, twilight and moonlit nights, with automatic exposure.
+- **Celestial clock.** Real sun and moon positions (including the moon phase) and ~9000 real stars for any date and time.
+- **Volumetric clouds.** A cloud layer lit by the sun, moon and sky, drifting with the wind.
+- **Physics.** Tiles get collision shapes for Godot physics and character interaction.
 
 ## Supported Platforms
-As of now the plugin is available for Windows, Linux, and **macOS (Apple Silicon)** as development platforms, with support for Web and Android coming in the future. See [`docs/BUILD_MACOS.md`](docs/BUILD_MACOS.md) for macOS build instructions.
-
-![Godot Cesium Plugin](readme_resources/NYC_Screenshot.png)
+Windows and Linux (x86_64), and **macOS (Apple Silicon)**. See [`docs/BUILD_MACOS.md`](docs/BUILD_MACOS.md) for macOS build instructions.
 
 ## Prerequisites
 
 - **Godot 4.7+** (the extension is built against the Godot 4.7 API)
+- **Forward+ or Mobile renderer** (the atmosphere and clouds use compute shaders)
 - **C++ 20** compiler
   - **Windows:** Visual Studio 2022 or 2026 with the "Desktop development with C++" workload, Windows 10/11 64-bit
-  - **Linux:** GCC/Clang, `libcurl4-openssl-dev`, x86_64
+  - **Linux:** GCC/Clang, x86_64
 - **Python 3.8+**
 - **Git**
 - **SCons, CMake and pkgconf.** The simplest way to get matching versions is a local virtual environment:
@@ -34,16 +32,16 @@ As of now the plugin is available for Windows, Linux, and **macOS (Apple Silicon
   ```
   CMake 4.2+ is required to build with Visual Studio 2026. `pkgconf` works around vcpkg trying to download `pkg-config` from MSYS2 mirrors that no longer host it.
 
-## Installation (as GDExtension)
+## Building
 
-### 1. Clone the Repository
+### 1. Clone the repository
 ```bash
-git clone https://github.com/Battle-Road/3D-Tiles-For-Godot.git
-cd 3D-Tiles-For-Godot
+git clone https://github.com/Battle-Road/3D-Tiles-For-Godot.git godot-digital-twin
+cd godot-digital-twin
 ```
 
 ### 2. Build
-Run SCons from the virtual environment. The first build clones godot-cpp and cesium-native and builds cesium-native together with all of its vcpkg dependencies, which takes a while. Later builds skip that step automatically; pass `buildCesium=yes` to force a rebuild.
+Run SCons from the virtual environment. The first build clones godot-cpp and the native geospatial library and builds it together with all of its vcpkg dependencies, which takes a while. Later builds skip that step automatically; pass `buildCesium=yes` to force a rebuild.
 
 ```bash
 # Debug build (used by the editor and by debug exports)
@@ -52,20 +50,18 @@ Run SCons from the virtual environment. The first build clones godot-cpp and ces
 .venv/Scripts/scons arch=x86_64 target=template_release production=yes
 ```
 
-Add `compiledb=yes` to generate a `compile_commands.json` for your IDE.
-
-#### Build Flags Explained:
+Build flags:
 
 * `target=template_debug|template_release`: which Godot build the library is for. Build both if you export release builds.
 * `api_version=4.7`: the Godot API to compile against (default `4.7`). The library loads in that version and newer.
-* `buildCesium=yes|no`: force or skip the cesium-native build (default: build only if it is missing).
+* `buildCesium=yes|no`: force or skip the native library build (default: build only if it is missing).
 * `precision=double`: double precision build (see below).
-* `compiledb=yes`: generate an IDE-friendly compilation database.
+* `compiledb=yes`: generate a `compile_commands.json` for your IDE.
 
-**The binaries are written to `godot3dtiles/addons/cesium_godot/lib/`**, for example `Godot3DTiles.windows.template_debug.x86_64.dll`.
+**The binaries are written to `godot3dtiles/addons/cesium_godot/lib/`.**
 
 ### 3. Run the test project
-`test_project/` is a ready-to-run Godot 4.7 project that loads a small **local** tileset from `res://`:
+`test_project/` is a ready-to-run Godot 4.7 project:
 
 ```bash
 cd test_project
@@ -77,110 +73,35 @@ godot --headless --path . --script res://tests/smoke_local_tileset.gd
 
 See [`test_project/README.md`](test_project/README.md) for details.
 
-## Double precision builds
-The plugin supports double precision mode for more accurate true origin navigation.
+### Double precision builds
+For the most accurate placement far from the origin:
 
-### Steps to build with doubles
+* Add `precision=double` to the build flags
+* Build Godot from [source](https://github.com/godotengine/godot) with `scons platform=windows arch=x64 precision=double`
+* Point the `.gdextension` file in the addon at your double precision library
 
-* Add `precision=double` to the build flags on the plugin
-* Download [Godot's source code on github](https://github.com/godotengine/godot)
-* Build Godot with `scons platform=windows arch=x64 precision=double`
-* Modify the `Godot3DTiles.gdextension` file to point to your double precision dll
+## Using it in your own project
 
+1. Create a Godot 4.7+ project with the **Forward+** renderer.
+2. Copy `godot3dtiles/addons/` into the project root:
+   ```
+   my_project/
+   ├── addons/
+   │   └── cesium_godot/
+   │       ├── atmosphere/
+   │       ├── clouds/
+   │       ├── lib/
+   │       ├── resources/
+   │       ├── scripts/
+   │       ├── visuals/
+   │       └── Godot3DTiles.gdextension
+   └── project.godot
+   ```
+3. Build a scene as in [Scene setup](#scene-setup) below.
 
-## Setting Up a Project
-### Create New Godot Project
+## Loading a tileset
 
-* Use Godot 4.7 or newer
-
-* Choose "Forward+" renderer in project settings
-
-### Copy Plugin Files
-
-* From the repository:
-
-  * Copy `godot3dtiles/addons/` folder to your project root
-
-Your project structure should look like:
-
-```
-my_project/
-├── addons/
-│   └── cesium_godot/
-│       ├── lib/
-│       ├── panels/
-│       ├── resources/
-│       ├── scripts/
-│       ├── visuals/
-│       ├── plugin.cfg
-│       └── Godot3DTiles.gdextension
-└── project.godot
-```
-
-Alternatively, you can choose to create a new project using the `godot3dtiles/` folder as the project's root
-
-### Enable the plugin
-
-* Open your project in Godot
-
-* Go to Project → Project Settings → Plugins
-
-* Enable "cesium_godot"
-
-## Getting Started
-
-### Using the Cesium Ion Panel
-
-![PanelDemo1](readme_resources/panel_default.png)
-
-The Cesium Ion Panel provides essential tools for managing geospatial content and configuring plugin integration with Cesium services.
-
-**Connect to Cesium ION**
-
-
-* Select Connect to Cesium ION to connect the plugin to your Cesium account.
-
-* Requires valid Cesium ION credentials
-
-* Grants access to your private assets and token-protected resources
-
-* Maintains session security through OAuth2 authorization flow.
-
-Once you've connected and authorized the application, you should see your Cesium Assets populate in the docked panel.
-
-![PanelDemo2](readme_resources/panel_populated.png)
-
-### Setting up your first scene
-
-![CreateScene](readme_resources/create_scene.png)
-
-**Create a new 3D scene**
-
-**Add a new tileset**
-You can choose between the different pre-defined tilesets provided to you on the Cesium Ion Panel, or create a new blank tileset to customize it with your desired asset id and data source URL.
-
-You should now see multiple nodes were added to your scene, depending on the option you picked.
-
-*Example with pre-defined tileset Cesium World Terrain + Bing Maps Aerial Imagery*
-![AddTileset](readme_resources/add_tileset.png)
-
-**Add a dynamic camera**
-
-Back to the Cesium Panel, you should now be able to click on the dynamic camera button and see it get added to your scene.
-
-![DynamicCamera](readme_resources/dynamic_camera.png)
-
-You should also see the tilesets and CesiumGeoreference have been added automatically to the camera's properties in the inspector.
-
-![CameraProperties](readme_resources/camera_properties.png)
-
-**Hit the Play button**
-Tiles should start loading in now!
-
-
-### Loading a local tileset
-
-Tilesets are read from disk. Point the `Cesium3DTileset`'s **Url** at a `tileset.json`:
+Add a `CesiumGeoreference` with a `Cesium3DTileset` child, and point the tileset's **Url** at a `tileset.json`:
 
 | Url | Notes |
 |---|---|
@@ -189,7 +110,7 @@ Tilesets are read from disk. Point the `Cesium3DTileset`'s **Url** at a `tileset
 | `C:/data/my_city/tileset.json`, `/home/me/my_city/tileset.json` | Absolute paths |
 | `file:///C:/data/my_city/tileset.json` | `file://` URLs |
 
-Relative URIs inside the tileset are resolved against the `tileset.json` location, and local reads bypass the network cache. See [`test_project/`](test_project/README.md) for a working example.
+Relative URIs inside the tileset are resolved against the `tileset.json` location. See [`test_project/`](test_project/README.md) for a working example.
 
 ## Sky, sun, moon and stars (atmosphere)
 
@@ -306,8 +227,27 @@ From scripts:
   - `sun_azimuth_elevation` / `moon_azimuth_elevation` (degrees);
   - `moon_phase`.
 
-### Limitations
+## Volumetric clouds
+
+`addons/cesium_godot/clouds/` adds a volumetric cloud layer around the globe, lit by the atmosphere (sun, moon and sky) and hazed like the terrain. The cloud shape and ray march follow SunshineClouds2 (MIT, see `LICENSE_SunshineClouds2.txt`). The noise lives in Earth-fixed space, so the clouds stay put while the floating origin moves, and drift with the wind in simulated time.
+
+Add a **VolumetricClouds** node next to the `Atmosphere` node and set its `atmosphere`, `georeference` and `clock`. It adds its compositor effect to the same WorldEnvironment, after the haze.
+
+| Group | Export | Default | Meaning |
+|---|---|---|---|
+| Layer | `cloud_floor`, `cloud_ceiling` | 1500, 6000 | Cloud base and top, metres above the ellipsoid |
+| | `coverage` | 0.82 | ~0.7 scattered, ~0.85 broken, 1 overcast |
+| | `density`, `extinction`, `sharpness` | 1, 0.04, 1 | Cloud density and edge softness |
+| | `wind` | (8, 2) | m/s towards east (x) and north (y) |
+| Lighting | `anisotropy`, `powder`, `ambient_strength` | 0.6, 0.5, 1 | Silver lining, dark edges, sky light |
+| Quality | `resolution_divider` | 2 | Cloud buffer resolution: 1 full, 2 half, 4 quarter |
+| | `max_distance` | 150000 | Clouds further than this (m) are not drawn |
+| | `accumulation` | 0.8 | Temporal smoothing; 0 = off |
+
+After a camera jump, call `reset_history()` on the node to discard the temporal history.
+
+## Limitations
 
 - **Camera above the atmosphere (more than about 100 km):** the space view (glow along the Earth's edge) is not done yet. See `atmosphere.md`, phase F.
 - **Transparent materials** are drawn after the haze effect, so they don't get haze.
-- **No clouds**, no terrain shadows in the haze (light shafts), and no ocean material yet.
+- No terrain shadows in the haze (light shafts) and no ocean material yet.
