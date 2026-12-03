@@ -37,8 +37,8 @@ Windows and Linux (x86_64).
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/Battle-Road/3D-Tiles-For-Godot.git godot-digital-twin
-cd godot-digital-twin
+git clone https://github.com/Sanmopre/Godot-Digital-Twin.git
+cd Godot-Digital-Twin
 ```
 
 ### 2. Build
