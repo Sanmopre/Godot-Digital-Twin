@@ -7,6 +7,7 @@ extends GeoCamera
 ##   --lat=43.26 --lon=-2.93 --height=1500 --heading=0 --pitch=-30
 ##   --screenshot=user://shot.png --screenshot-after=20   (save a frame and quit)
 ##   --fly=<m/s>   move forward automatically (exercises origin shifting)
+##   --turn=<deg/s>   turn (heading) automatically (exercises cloud reprojection)
 ##   --time=2026-06-21T19:30:00 --time-scale=600   (read by CelestialClock)
 ##   --no-vsync    uncapped frame rate (performance checks)
 ##   --ap=0..1     aerial perspective strength (0 = off)
@@ -14,6 +15,7 @@ extends GeoCamera
 var _screenshot_path := ""
 var _screenshot_after := -1.0
 var _auto_fly_speed := 0.0
+var _auto_turn_speed := 0.0
 var _elapsed := 0.0
 var _hud: Label
 var _ap_strength := -1.0
@@ -41,6 +43,7 @@ func _parse_cmdline() -> void:
 			"screenshot": _screenshot_path = parts[1]
 			"screenshot-after": _screenshot_after = parts[1].to_float()
 			"fly": _auto_fly_speed = parts[1].to_float()
+			"turn": _auto_turn_speed = parts[1].to_float()
 			"ap": _ap_strength = parts[1].to_float()
 	if "--no-vsync" in OS.get_cmdline_user_args():
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
@@ -50,6 +53,8 @@ func _process(delta: float) -> void:
 	_elapsed += delta
 	if _auto_fly_speed != 0.0:
 		move_local(Vector3(0.0, 0.0, _auto_fly_speed * delta))
+	if _auto_turn_speed != 0.0:
+		heading = fposmod(heading + _auto_turn_speed * delta, 360.0)
 	if _ap_strength >= 0.0:
 		var atmosphere := get_tree().get_first_node_in_group(&"atmosphere")
 		if atmosphere != null:

@@ -55,8 +55,6 @@ layout(set = 0, binding = 7) uniform sampler3D noise_medium;
 layout(set = 0, binding = 8) uniform sampler3D noise_small;
 layout(set = 0, binding = 9) uniform sampler2D noise_xl;
 layout(set = 0, binding = 10) uniform sampler2D height_gradient;
-layout(set = 0, binding = 11) uniform sampler2D history_color;
-layout(set = 0, binding = 12) uniform sampler2D history_data;
 layout(set = 0, binding = 13, rgba32f) uniform restrict writeonly image2D out_data;
 layout(set = 0, binding = 14) uniform sampler2D sky_view_lut;
 layout(set = 0, binding = 15) uniform sampler2D sky_view_moon_lut;
@@ -177,9 +175,12 @@ vec3 sky_ambient(float r) {
 	return (s + m * c.moon.w) / 6.0;
 }
 
+// Ray-start jitter: interleaved gradient noise (well spread over any 3x3 block, which the
+// resolve pass averages), rotated each frame by the golden ratio so that every pixel also
+// walks evenly through [0, 1) over time (no fixed lattice once accumulated).
 float interleaved_gradient_noise(vec2 pixel, float frame) {
-	pixel += 5.588238 * mod(frame, 64.0);
-	return fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+	float ign = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+	return fract(ign + 0.61803399 * mod(frame, 1024.0));
 }
 
 void main() {
@@ -259,7 +260,8 @@ void main() {
 		float min_step = c.march.x;
 		float max_step = c.march.y;
 		int max_steps = int(c.march.z);
-		float t = t0 + dither * max_step;
+		// Jitter by a whole step at the entry distance (steps grow with distance)
+		float t = t0 + dither * max_step * (1.0 + t0 * c.display.z);
 		for (int i = 0; i < max_steps && t < t1; i++) {
 			vec3 P = ro + d * t;
 			vec3 oc = o + d * t; // relative to the planet centre
@@ -333,24 +335,66 @@ void main() {
 	}
 	vec4 current = vec4(color, alpha);
 	vec4 data = vec4(first_hit, mean_depth, 0.0, 1.0);
+	imageStore(out_color, id, current);
+	imageStore(out_data, id, data);
+}
+"""
 
-	// Temporal accumulation: reproject the cloud's mean depth into the previous frame
-	if (c.display.y > 0.0) {
-		float reproject_dist = min(mean_depth, 1e7);
-		vec4 prev_clip = c.engine_to_prev_clip * vec4(ro + d * reproject_dist, 1.0);
+## Resolve pass (cloud-buffer resolution): spatial 3x3 average of this frame's march (removes
+## the jitter pattern), then temporal accumulation with the reprojected history clipped to
+## this frame's neighbourhood (no ghosting or smearing while the camera moves).
+const RESOLVE := """
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+""" + PARAMS + """
+layout(set = 0, binding = 0) uniform sampler2D raw_color;
+layout(set = 0, binding = 1) uniform sampler2D raw_data;
+layout(set = 0, binding = 2) uniform sampler2D history_color;
+layout(set = 0, binding = 3) uniform sampler2D history_data;
+layout(set = 0, binding = 4, rgba16f) uniform restrict writeonly image2D out_color;
+layout(set = 0, binding = 6, rgba32f) uniform restrict writeonly image2D out_data;
+
+void main() {
+	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(c.sizes.xy);
+	if (id.x >= size.x || id.y >= size.y) {
+		return;
+	}
+	// Neighbourhood statistics of this frame (premultiplied colour + alpha)
+	vec4 m1 = vec4(0.0);
+	vec4 m2 = vec4(0.0);
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			vec4 s = texelFetch(raw_color, clamp(id + ivec2(x, y), ivec2(0), size - 1), 0);
+			m1 += s;
+			m2 += s * s;
+		}
+	}
+	m1 /= 9.0;
+	m2 /= 9.0;
+	vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
+	vec4 current = m1;
+	vec4 data = texelFetch(raw_data, id, 0);
+	float mean_depth = data.y;
+
+	float history_weight = c.display.y;
+	if (history_weight > 0.0) {
+		vec2 uv = (vec2(id) + 0.5) / vec2(size);
+		vec4 view_dir = c.inv_projection * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+		vec3 d = normalize(mat3(c.cam_to_engine) * normalize(view_dir.xyz / view_dir.w));
+		vec3 ro = c.cam_to_engine[3].xyz;
+		vec4 prev_clip = c.engine_to_prev_clip * vec4(ro + d * min(mean_depth, 1e7), 1.0);
 		if (prev_clip.w > 0.0) {
 			vec2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5 + 0.5;
 			if (all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
 				vec4 hist = textureLod(history_color, prev_uv, 0.0);
 				vec4 hist_data = textureLod(history_data, prev_uv, 0.0);
-				// Reject history only across depth discontinuities between two clearly visible
-				// clouds (a near cloud moving over a far one); faint edges always accumulate
-				bool faint = hist.a < 0.3 || alpha < 0.3;
-				float tolerance = max(0.25 * mean_depth, 4.0 * c.march.y);
-				if (faint || abs(hist_data.y - mean_depth) < tolerance) {
-					current = mix(current, hist, c.display.y);
-					data.y = mix(mean_depth, hist_data.y, c.display.y);
-				}
+				// Variance clipping: history outside this frame's range is stale
+				vec4 lo = m1 - 1.25 * sigma;
+				vec4 hi = m1 + 1.25 * sigma;
+				hist = clamp(hist, lo, hi);
+				current = mix(current, hist, history_weight);
+				data.y = mix(mean_depth, hist_data.y, history_weight);
 			}
 		}
 	}

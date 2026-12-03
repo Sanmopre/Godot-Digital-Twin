@@ -5,9 +5,10 @@ extends CompositorEffect
 ## by the VolumetricClouds node; runs after AerialPerspectiveEffect, so the terrain behind
 ## the clouds is already hazed and the clouds carry their own haze.
 ##
-## Pass 1 (cloud_shaders.gd MARCH) ray-marches at reduced resolution into a ping-pong pair
-## of buffers with temporal accumulation; pass 2 (COMPOSITE) blends them over the scene at
-## full resolution, cut by the scene depth.
+## Pass 1 (cloud_shaders.gd MARCH) ray-marches at reduced resolution into a raw buffer;
+## pass 2 (RESOLVE) filters it spatially and accumulates it over time into a ping-pong pair
+## of history buffers; pass 3 (COMPOSITE) blends the result over the scene at full
+## resolution, cut by the scene depth.
 
 const CloudShaders := preload("cloud_shaders.gd")
 
@@ -46,6 +47,8 @@ var _params_buffer := RID()
 var _composite_buffer := RID()
 var _color := [RID(), RID()]
 var _data := [RID(), RID()]
+var _raw_color := RID()
+var _raw_data := RID()
 var _size := Vector2i.ZERO
 var _ping := 0
 var _frame := 0
@@ -65,7 +68,7 @@ func _init() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE and _rd != null:
 		# No method calls on self here: the script instance is already being torn down
-		for rid in [_color[0], _color[1], _data[0], _data[1],
+		for rid in [_color[0], _color[1], _data[0], _data[1], _raw_color, _raw_data,
 				_linear_clamp, _linear_repeat, _nearest, _params_buffer, _composite_buffer]:
 			if rid.is_valid():
 				_rd.free_rid(rid)
@@ -84,10 +87,11 @@ func _ensure_pipelines() -> bool:
 	if _rd == null:
 		_failed = true
 		return false
-	for key in [&"march", &"composite"]:
+	var sources := {&"march": CloudShaders.MARCH, &"resolve": CloudShaders.RESOLVE, &"composite": CloudShaders.COMPOSITE}
+	for key in sources:
 		var source := RDShaderSource.new()
 		source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
-		source.source_compute = CloudShaders.MARCH if key == &"march" else CloudShaders.COMPOSITE
+		source.source_compute = sources[key]
 		var spirv := _rd.shader_compile_spirv_from_source(source)
 		if spirv.compile_error_compute != "":
 			push_error("VolumetricCloudsEffect: %s shader failed to compile:\n%s" % [key, spirv.compile_error_compute])
@@ -119,6 +123,11 @@ func _free_targets() -> void:
 				_rd.free_rid(rid)
 		_color[i] = RID()
 		_data[i] = RID()
+	for rid in [_raw_color, _raw_data]:
+		if rid.is_valid():
+			_rd.free_rid(rid)
+	_raw_color = RID()
+	_raw_data = RID()
 
 
 func _ensure_targets(size: Vector2i) -> void:
@@ -129,6 +138,8 @@ func _ensure_targets(size: Vector2i) -> void:
 	for i in 2:
 		_color[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 		_data[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+	_raw_color = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+	_raw_data = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
 	reset_history = true
 
 
@@ -213,7 +224,7 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 
 	var march_uniforms: Array[RDUniform] = [
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 0, [atmosphere_params]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [_color[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [_raw_color]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [lut_sampler, transmittance_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [lut_sampler, multiscattering_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, [_nearest, buffers.get_depth_layer(view)]),
@@ -223,13 +234,22 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, [_linear_repeat, noise_small]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, [_linear_repeat, noise_xl]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, [_linear_clamp, height_gradient]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, [_linear_clamp, _color[previous]]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, [_nearest, _data[previous]]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 13, [_data[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 13, [_raw_data]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, [lut_sampler, sky_view_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, [lut_sampler, sky_view_moon_lut]),
 	]
 	_dispatch(&"march", march_uniforms, low)
+
+	var resolve_uniforms: Array[RDUniform] = [
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_nearest, _raw_color]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_nearest, _raw_data]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_linear_clamp, _color[previous]]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [_nearest, _data[previous]]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 4, [_color[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [_params_buffer]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 6, [_data[current]]),
+	]
+	_dispatch(&"resolve", resolve_uniforms, low)
 
 	var composite := PackedFloat32Array()
 	_append_projection(composite, inv_projection)

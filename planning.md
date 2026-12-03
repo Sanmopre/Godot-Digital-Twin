@@ -1003,6 +1003,10 @@ The user's instruction: don't copy the repo's sources; add the necessary bits on
   - cause: empty pixels used the march end as their depth, so empty and hit neighbours never matched;
   - fix: empty pixels use the layer entry; faint pixels (alpha < 0.3) always accumulate; rejection only applies between two clearly visible clouds at different depths;
   - some faint stipple remains on clouds close overhead. A bicubic upsample or v2's blur could fix it later.
+- **Lattice pattern and smearing while the camera moves** (2026-12-03, fixed):
+  - cause: one jittered sample per pixel per frame, with the jitter from interleaved gradient noise (a regular diagonal lattice). The history was reused unclamped (faint pixels always), so the lattice showed and dragged across the screen while turning; the jitter also ignored the step growth, which left fixed bands in the distance;
+  - fix: the march writes a raw buffer. A new `RESOLVE` pass averages each pixel's 3×3 neighbourhood (the noise is designed to cancel over 3×3), clips the reprojected history to that neighbourhood's mean ± 1.25σ, then blends. The jitter is scaled by the grown step and rotated by the golden ratio each frame. The old depth-based history rejection is gone;
+  - checked with the new `--turn=<deg/s>` option of `GeoFlyCamera`: static, turning at 30 and 120 °/s, flying at 300 m/s, noon and dawn. No lattice, no trails; the clouds are slightly softer.
 
 **Results** (CDB scene, 1280×720, RTX 4090, half resolution):
 - noon at 800 m: cumulus with shaded bases and haze towards the horizon, **1135 fps** with `--no-vsync`;
