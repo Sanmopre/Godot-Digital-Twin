@@ -1,9 +1,9 @@
 """Converts the Yale Bright Star Catalogue (BSC5) into the compact star list used by
-the atmosphere sky (godot3dtiles/addons/cesium_godot/atmosphere/data/bsc5_stars.json).
+the atmosphere sky (godot_digital_twin/addons/cesium_godot/atmosphere/data/bsc5_stars.json).
 
 Usage:
     curl -o bsc5.dat.gz http://tdc-www.harvard.edu/catalogs/bsc5.dat.gz
-    python -I tools/make_star_catalog.py bsc5.dat.gz godot3dtiles/addons/cesium_godot/atmosphere/data/bsc5_stars.json
+    python -I tools/make_star_catalog.py bsc5.dat.gz godot_digital_twin/addons/cesium_godot/atmosphere/data/bsc5_stars.json
 
 BSC5: Hoffleit & Warren (1991), 5th revised ed., ~9110 stars to V ~ 6.5, J2000 positions.
 Output: {"epoch": "J2000", "stars": [[ra_deg, dec_deg, vmag, r, g, b], ...]}, brightest first.

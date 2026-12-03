@@ -59,14 +59,14 @@ Build flags:
 * `precision=double`: double precision build (see below).
 * `compiledb=yes`: generate a `compile_commands.json` for your IDE.
 
-**The binaries are written to `godot3dtiles/addons/cesium_godot/lib/`.**
+**The binaries are written to `godot_digital_twin/addons/cesium_godot/lib/`.**
 
 ### 3. Run the test project
 `test_project/` is a ready-to-run Godot 4.7 project:
 
 ```bash
 cd test_project
-python link_addon.py      # links ../godot3dtiles/addons/cesium_godot into the project (once)
+python link_addon.py      # links ../godot_digital_twin/addons/cesium_godot into the project (once)
 godot --path .            # or open test_project/project.godot in the editor
 # Headless smoke test (exit code 0 = tiles loaded and visible):
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
@@ -86,7 +86,7 @@ For the most accurate placement far from the origin:
 ## Using it in your own project
 
 1. Create a Godot 4.7+ project with the **Forward+** renderer.
-2. Copy `godot3dtiles/addons/` into the project root:
+2. Copy `godot_digital_twin/addons/` into the project root:
    ```
    my_project/
    ├── addons/
@@ -97,7 +97,7 @@ For the most accurate placement far from the origin:
    │       ├── resources/
    │       ├── scripts/
    │       ├── visuals/
-   │       └── Godot3DTiles.gdextension
+   │       └── GodotDigitalTwin.gdextension
    └── project.godot
    ```
 3. Build a scene as in [Scene setup](#scene-setup) below.

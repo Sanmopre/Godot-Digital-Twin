@@ -3,7 +3,7 @@ import os
 import sys
 import CesiumBuildUtils as cesium_build_utils
 
-LIB_NAME = "Godot3DTiles"
+LIB_NAME = "GodotDigitalTwin"
 
 # Glob source files
 sources = Glob("cesium_auxiliars/*.cpp")
@@ -53,14 +53,14 @@ SConscript("cesium_godot/SCsub", exports="env")
 # Create shared library
 if env["platform"] == "macos":
     library = env.SharedLibrary(
-        "godot3dtiles/addons/cesium_godot/lib/lib{}{}{}".format(
+        "godot_digital_twin/addons/cesium_godot/lib/lib{}{}{}".format(
             LIB_NAME, env["suffix"], env["SHLIBSUFFIX"]
         ),
         source=sources,
     )
 else:
     library = env.SharedLibrary(
-        "godot3dtiles/addons/cesium_godot/lib/{}{}{}".format(
+        "godot_digital_twin/addons/cesium_godot/lib/{}{}{}".format(
             LIB_NAME, env["suffix"], env["SHLIBSUFFIX"]),
         source=sources,
     )

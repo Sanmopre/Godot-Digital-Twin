@@ -13,7 +13,7 @@ It loads **local** tilesets only (the extension has no network, Cesium ion or ed
    ```bash
    python link_addon.py
    ```
-   This creates `addons/cesium_godot`, a junction on Windows or a symlink elsewhere, pointing at `../godot3dtiles/addons/cesium_godot`. Every rebuild is picked up without copying.
+   This creates `addons/cesium_godot`, a junction on Windows or a symlink elsewhere, pointing at `../godot_digital_twin/addons/cesium_godot`. Every rebuild is picked up without copying.
 3. Open `project.godot` in Godot 4.7+ and run it (F5).
 
 
