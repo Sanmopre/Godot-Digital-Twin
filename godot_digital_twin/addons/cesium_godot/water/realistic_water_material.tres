@@ -1,37 +1,54 @@
-[gd_resource type="ShaderMaterial" format=3]
+[gd_resource type="ShaderMaterial" format=3 uid="uid://dso53ygcppf6o"]
 
-[ext_resource type="Shader" path="res://addons/cesium_godot/water/realistic_water.gdshader" id="1_shader"]
+[ext_resource type="Shader" uid="uid://53ygosnxtd1j" path="res://addons/cesium_godot/water/realistic_water.gdshader" id="1_shader"]
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_1"]
 seed = 7
 frequency = 0.02
 
 [sub_resource type="NoiseTexture2D" id="NoiseTexture2D_1"]
-width = 512
-height = 512
+noise = SubResource("FastNoiseLite_1")
 seamless = true
 as_normal_map = true
 bump_strength = 6.0
-noise = SubResource("FastNoiseLite_1")
 
 [sub_resource type="FastNoiseLite" id="FastNoiseLite_2"]
 seed = 31
 frequency = 0.03
 
 [sub_resource type="NoiseTexture2D" id="NoiseTexture2D_2"]
-width = 512
-height = 512
+noise = SubResource("FastNoiseLite_2")
 seamless = true
 as_normal_map = true
 bump_strength = 6.0
-noise = SubResource("FastNoiseLite_2")
 
 [resource]
 render_priority = 0
 shader = ExtResource("1_shader")
+shader_parameter/absorptioncolour = Color(0.55, 0.78, 0.82, 1)
+shader_parameter/absorptionmultiplier = 1.0
+shader_parameter/water_colour = Color(0.05, 0.17, 0.21, 1)
+shader_parameter/water_colour_mix = 0.85
+shader_parameter/AirIOR = 1.0
+shader_parameter/IOR = 1.33
+shader_parameter/sampler1speed = Vector2(0.02, 0)
+shader_parameter/sampler2speed = Vector2(0, 0.02)
+shader_parameter/samplermix = 0.5
+shader_parameter/samplerscale = Vector2(0.05, 0.05)
 shader_parameter/normal1tex = SubResource("NoiseTexture2D_1")
 shader_parameter/normal2tex = SubResource("NoiseTexture2D_2")
 shader_parameter/normalstrength = 0.6
-shader_parameter/samplerscale = Vector2(0.05, 0.05)
-shader_parameter/traced_ssr_steps = 64
+shader_parameter/heightstrength = 0.0
+shader_parameter/flow_speed = 0.8
+shader_parameter/flow_cycle = 4.0
+shader_parameter/refraction_type = 1
+shader_parameter/simple_refraction_amount = 0.1
+shader_parameter/traced_refraction_far_clip = 50.0
+shader_parameter/traced_refraction_steps = 512
+shader_parameter/edge_effect = false
+shader_parameter/edge_size = 0.1
+shader_parameter/foam_or_fade = false
+shader_parameter/ssr_type = 2
 shader_parameter/traced_ssr_far_clip = 200.0
+shader_parameter/traced_ssr_steps = 64
+shader_parameter/ssr_screen_fade = 0.05

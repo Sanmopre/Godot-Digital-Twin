@@ -36,9 +36,8 @@ godot_digital_twin/addons/cesium_godot/lib/*
 !godot-html/ultralight/lib/*.lib
 !cesium_godot/third_party/litehtml/*.lib
 
-# Ignore any project import files 
-godot_digital_twin/**/*.uid
-godot_digital_twin/**/*.import
+# The addon's .uid and .import files are tracked: scenes and resources reference the
+# UIDs, so every checkout must share them
 
 # Ignore large files
 *.ipch
