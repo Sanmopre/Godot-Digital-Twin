@@ -123,7 +123,14 @@ public:
 
 #pragma endregion
 
+	/// Selects and shows tiles for one camera (the viewport's current camera FOV, placed at
+	/// the georeference origin when georeferenced).
 	void update_tileset(const Transform3D& cameraTransform);
+
+	/// Selects and shows tiles for several cameras at once (Array of Camera3D): each camera's
+	/// own position, orientation, projection (perspective or off-axis frustum) and viewport
+	/// size. The tiles shown are those needed by any of them. Call once per frame.
+	void update_tileset_views(const Array& cameras);
 
 	/// Timings (ms) and counts of the last update_tileset call, for profiling:
 	/// view_ms (traversal), load_ms (loadTiles: main-thread tile creation and unloading),
@@ -154,6 +161,8 @@ public:
 	PackedStringArray _get_configuration_warnings() const override;
 
 private:
+	void ensure_tileset_loaded(bool isGeoreferenced);
+	void select_tiles(const std::vector<Cesium3DTilesSelection::ViewState>& views);
 
 	void recreate_tileset();
 

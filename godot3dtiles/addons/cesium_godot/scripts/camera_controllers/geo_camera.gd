@@ -8,7 +8,8 @@ extends Camera3D
 ## precise coordinates. With the georeference in the Local Horizontal frame (the
 ## default), +Y is "up" at the camera: this is what the Atmosphere sky expects.
 ##
-## Every frame it also feeds the camera to the tilesets (Cesium3DTileset.update_tileset).
+## Tiles: GeoViews updates the tilesets every frame with this camera and every GeoViewCamera
+## (multi-view: other viewports, attached display channels...), see geo_view_camera.gd.
 ##
 ## Built-in free-fly controls (can be turned off with `fly_controls`):
 ##   hold the right mouse button and move the mouse to look around;
@@ -66,6 +67,8 @@ func _init() -> void:
 
 
 func _ready() -> void:
+	add_to_group(GeoViews.GROUP)
+	GeoViews.ensure(get_tree())
 	if tilesets.is_empty() and georeference != null:
 		for child in georeference.find_children("*", "Cesium3DTileset", true, false):
 			tilesets.append(child)
@@ -77,7 +80,7 @@ func apply_now() -> void:
 	_apply_position()
 	_apply_orientation()
 	_orient_fallback_sun()
-	_update_tilesets()
+	GeoViews.update(get_tree())
 
 
 ## Moves the camera to latitude / longitude (degrees) and height (metres).
@@ -156,9 +159,9 @@ func _process(delta: float) -> void:
 				speed *= 5.0
 			move_local(move.normalized() * speed * delta)
 	# The engine frame turns with the origin: re-derive the orientation every frame
+	# (GeoViews then updates the tilesets with every camera, later in the frame)
 	_apply_orientation()
 	_orient_fallback_sun()
-	_update_tilesets()
 
 
 func _apply_position() -> void:
@@ -206,12 +209,3 @@ func _orient_fallback_sun() -> void:
 	var light_dir := -to_sun.normalized()
 	var side := light_dir.cross(enu[2]).normalized()
 	fallback_sun_light.global_transform = Transform3D(Basis(side, side.cross(light_dir), -light_dir).orthonormalized(), Vector3.ZERO)
-
-
-func _update_tilesets() -> void:
-	if georeference == null:
-		return
-	var camera_xform := georeference.get_tx_engine_to_ecef() * global_transform
-	for tileset in tilesets:
-		if tileset != null:
-			tileset.update_tileset(camera_xform)

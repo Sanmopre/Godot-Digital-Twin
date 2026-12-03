@@ -1,14 +1,21 @@
 @tool
 class_name VolumetricCloudsEffect
 extends CompositorEffect
-## Volumetric clouds as a compositor effect (pre-transparent). Created and fed every frame
+## Volumetric clouds as a compositor effect (post-transparent). Created and fed every frame
 ## by the VolumetricClouds node; runs after AerialPerspectiveEffect, so the terrain behind
 ## the clouds is already hazed and the clouds carry their own haze.
+## Post-transparent so that translucent tile materials (glTF BLEND, e.g. water) are drawn
+## before the clouds and stay behind them; they write no depth, so the clouds' depth cut
+## uses the opaque surface under them (the seabed or the ground sphere).
 ##
 ## Pass 1 (cloud_shaders.gd MARCH) ray-marches at reduced resolution into a raw buffer;
 ## pass 2 (RESOLVE) filters it spatially and accumulates it over time into a ping-pong pair
 ## of history buffers; pass 3 (COMPOSITE) blends the result over the scene at full
 ## resolution, cut by the scene depth.
+##
+## Several viewports (GeoViewCamera multi-view) share this effect: the temporal history, the
+## previous camera and the buffers are kept per viewport (per RenderSceneBuffersRD), so each
+## view accumulates only its own frames.
 
 const CloudShaders := preload("cloud_shaders.gd")
 
@@ -43,24 +50,36 @@ var _pipelines := {}
 var _linear_clamp := RID()
 var _linear_repeat := RID()
 var _nearest := RID()
-var _params_buffer := RID()
-var _composite_buffer := RID()
-var _color := [RID(), RID()]
-var _data := [RID(), RID()]
-var _raw_color := RID()
-var _raw_data := RID()
-var _size := Vector2i.ZERO
-var _ping := 0
 var _frame := 0
-# Previous frame's camera, for reprojection: ECEF rotation and position (double), projection
-var _prev_cam_rotation_ecef := Basis()
-var _prev_cam_ecef := PackedFloat64Array([0.0, 0.0, 0.0])
-var _prev_projection := Projection()
-var _has_prev := false
+# Per-viewport state: RenderSceneBuffersRD instance id -> ViewState
+var _views := {}
+# Views not rendered for this many callbacks are freed (viewport removed or disabled)
+const VIEW_TIMEOUT := 600
+
+
+class ViewState:
+	var params_buffer := RID()
+	var composite_buffer := RID()
+	var color := [RID(), RID()]
+	var data := [RID(), RID()]
+	var raw_color := RID()
+	var raw_data := RID()
+	var size := Vector2i.ZERO
+	var ping := 0
+	var last_used := 0
+	var reset := true
+	# Previous frame's camera, for reprojection: ECEF rotation and position (double), projection
+	var prev_cam_rotation_ecef := Basis()
+	var prev_cam_ecef := PackedFloat64Array([0.0, 0.0, 0.0])
+	var prev_projection := Projection()
+	var has_prev := false
+
+	func rids() -> Array[RID]:
+		return [color[0], color[1], data[0], data[1], raw_color, raw_data, params_buffer, composite_buffer]
 
 
 func _init() -> void:
-	effect_callback_type = EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT
+	effect_callback_type = EFFECT_CALLBACK_TYPE_POST_TRANSPARENT
 	access_resolved_color = true
 	access_resolved_depth = true
 
@@ -68,8 +87,11 @@ func _init() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE and _rd != null:
 		# No method calls on self here: the script instance is already being torn down
-		for rid in [_color[0], _color[1], _data[0], _data[1], _raw_color, _raw_data,
-				_linear_clamp, _linear_repeat, _nearest, _params_buffer, _composite_buffer]:
+		for key in _views:
+			for rid in _views[key].rids():
+				if rid.is_valid():
+					_rd.free_rid(rid)
+		for rid in [_linear_clamp, _linear_repeat, _nearest]:
 			if rid.is_valid():
 				_rd.free_rid(rid)
 		for key in _pipelines:
@@ -111,36 +133,53 @@ func _ensure_pipelines() -> bool:
 	_linear_repeat = _rd.sampler_create(s)
 	var n := RDSamplerState.new()
 	_nearest = _rd.sampler_create(n)
-	_params_buffer = _rd.storage_buffer_create(128 * 4)
-	_composite_buffer = _rd.storage_buffer_create(20 * 4)
 	return true
 
 
-func _free_targets() -> void:
+## The state of the viewport being rendered; frees the states of viewports gone for a while.
+func _view_state(buffers: RenderSceneBuffersRD) -> ViewState:
+	var key := buffers.get_instance_id()
+	var view: ViewState = _views.get(key)
+	if view == null:
+		view = ViewState.new()
+		view.params_buffer = _rd.storage_buffer_create(128 * 4)
+		view.composite_buffer = _rd.storage_buffer_create(20 * 4)
+		_views[key] = view
+	view.last_used = _frame
+	for other in _views.keys():
+		if _frame - _views[other].last_used > VIEW_TIMEOUT:
+			for rid in _views[other].rids():
+				if rid.is_valid():
+					_rd.free_rid(rid)
+			_views.erase(other)
+	return view
+
+
+func _free_targets(view: ViewState) -> void:
 	for i in 2:
-		for rid in [_color[i], _data[i]]:
+		for rid in [view.color[i], view.data[i]]:
 			if rid.is_valid():
 				_rd.free_rid(rid)
-		_color[i] = RID()
-		_data[i] = RID()
-	for rid in [_raw_color, _raw_data]:
+		view.color[i] = RID()
+		view.data[i] = RID()
+	for rid in [view.raw_color, view.raw_data]:
 		if rid.is_valid():
 			_rd.free_rid(rid)
-	_raw_color = RID()
-	_raw_data = RID()
+	view.raw_color = RID()
+	view.raw_data = RID()
 
 
-func _ensure_targets(size: Vector2i) -> void:
-	if size == _size and _color[0].is_valid():
+func _ensure_targets(view: ViewState, size: Vector2i) -> void:
+	if size == view.size and view.color[0].is_valid():
 		return
-	_free_targets()
-	_size = size
+	_free_targets(view)
+	view.size = size
 	for i in 2:
-		_color[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
-		_data[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
-	_raw_color = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
-	_raw_data = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
-	reset_history = true
+		view.color[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+		view.data[i] = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+	view.raw_color = _create_target(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
+	view.raw_data = _create_target(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+	view.reset = true
 
 
 func _create_target(size: Vector2i, data_format: int) -> RID:
@@ -175,7 +214,14 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 		return
 	var divider := maxi(resolution_divider, 1)
 	var low := Vector2i(ceili(float(full.x) / divider), ceili(float(full.y) / divider))
-	_ensure_targets(low)
+	_frame += 1
+	if reset_history:
+		# Camera jump: every viewport starts over
+		reset_history = false
+		for key in _views:
+			_views[key].reset = true
+	var state := _view_state(buffers)
+	_ensure_targets(state, low)
 
 	var cam := scene_data.get_cam_transform()
 	var projection := scene_data.get_cam_projection()
@@ -187,18 +233,17 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	var cam_offset := engine_to_ecef * cam.origin
 	var cam_ecef := PackedFloat64Array([origin_ecef[0] + cam_offset.x, origin_ecef[1] + cam_offset.y, origin_ecef[2] + cam_offset.z])
 	var engine_to_prev_clip := Projection()
-	var history := accumulation if (_has_prev and not reset_history) else 0.0
-	if _has_prev:
-		var prev_inv := _prev_cam_rotation_ecef.transposed()
-		var delta := Vector3(origin_ecef[0] - _prev_cam_ecef[0], origin_ecef[1] - _prev_cam_ecef[1], origin_ecef[2] - _prev_cam_ecef[2])
+	var history := accumulation if (state.has_prev and not state.reset) else 0.0
+	if state.has_prev:
+		var prev_inv := state.prev_cam_rotation_ecef.transposed()
+		var delta := Vector3(origin_ecef[0] - state.prev_cam_ecef[0], origin_ecef[1] - state.prev_cam_ecef[1], origin_ecef[2] - state.prev_cam_ecef[2])
 		var engine_to_prev_view := Transform3D(prev_inv * engine_to_ecef, prev_inv * delta)
-		engine_to_prev_clip = _prev_projection * Projection(engine_to_prev_view)
-	_prev_cam_rotation_ecef = cam_rotation_ecef
-	_prev_cam_ecef = cam_ecef
-	_prev_projection = projection
-	_has_prev = true
-	reset_history = false
-	_frame += 1
+		engine_to_prev_clip = state.prev_projection * Projection(engine_to_prev_view)
+	state.prev_cam_rotation_ecef = cam_rotation_ecef
+	state.prev_cam_ecef = cam_ecef
+	state.prev_projection = projection
+	state.has_prev = true
+	state.reset = false
 
 	var params := PackedFloat32Array()
 	_append_projection(params, inv_projection)
@@ -215,39 +260,39 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	tail[55] = float(full.y)
 	params.append_array(tail)
 	var bytes := params.to_byte_array()
-	_rd.buffer_update(_params_buffer, 0, bytes.size(), bytes)
+	_rd.buffer_update(state.params_buffer, 0, bytes.size(), bytes)
 
 	var view := 0 # multiview not supported yet: the first view only
-	var current := _ping
-	var previous := 1 - _ping
-	_ping = previous
+	var current := state.ping
+	var previous := 1 - state.ping
+	state.ping = previous
 
 	var march_uniforms: Array[RDUniform] = [
 		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 0, [atmosphere_params]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [_raw_color]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 1, [state.raw_color]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [lut_sampler, transmittance_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [lut_sampler, multiscattering_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, [_nearest, buffers.get_depth_layer(view)]),
-		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [_params_buffer]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [state.params_buffer]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, [_linear_repeat, noise_large]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, [_linear_repeat, noise_medium]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, [_linear_repeat, noise_small]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 9, [_linear_repeat, noise_xl]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, [_linear_clamp, height_gradient]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 13, [_raw_data]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 13, [state.raw_data]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, [lut_sampler, sky_view_lut]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, [lut_sampler, sky_view_moon_lut]),
 	]
 	_dispatch(&"march", march_uniforms, low)
 
 	var resolve_uniforms: Array[RDUniform] = [
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_nearest, _raw_color]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_nearest, _raw_data]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_linear_clamp, _color[previous]]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [_nearest, _data[previous]]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 4, [_color[current]]),
-		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [_params_buffer]),
-		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 6, [_data[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, [_nearest, state.raw_color]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_nearest, state.raw_data]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_linear_clamp, state.color[previous]]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [_nearest, state.data[previous]]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 4, [state.color[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 5, [state.params_buffer]),
+		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 6, [state.data[current]]),
 	]
 	_dispatch(&"resolve", resolve_uniforms, low)
 
@@ -255,13 +300,13 @@ func _render_callback(callback_type: int, render_data: RenderData) -> void:
 	_append_projection(composite, inv_projection)
 	composite.append_array([float(full.x), float(full.y), 0.0, 0.0])
 	var cbytes := composite.to_byte_array()
-	_rd.buffer_update(_composite_buffer, 0, cbytes.size(), cbytes)
+	_rd.buffer_update(state.composite_buffer, 0, cbytes.size(), cbytes)
 	var composite_uniforms: Array[RDUniform] = [
 		_u(RenderingDevice.UNIFORM_TYPE_IMAGE, 0, [buffers.get_color_layer(view)]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_linear_clamp, _color[current]]),
-		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_nearest, _data[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, [_linear_clamp, state.color[current]]),
+		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, [_nearest, state.data[current]]),
 		_u(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, [_nearest, buffers.get_depth_layer(view)]),
-		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 4, [_composite_buffer]),
+		_u(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 4, [state.composite_buffer]),
 	]
 	_dispatch(&"composite", composite_uniforms, full)
 

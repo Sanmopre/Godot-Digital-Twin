@@ -1,5 +1,8 @@
 #include "Cesium3DTilesSelection/BoundingVolume.h"
 #include "Cesium3DTilesSelection/ViewState.h"
+#include "CesiumGeometry/Transforms.h"
+#include <limits>
+#include <vector>
 #include "CesiumGeometry/BoundingCylinderRegion.h"
 #include "CesiumGeometry/BoundingSphere.h"
 #include "CesiumGeometry/OrientedBoundingBox.h"
@@ -387,18 +390,21 @@ Ref<Material> Cesium3DTileset::get_water_material() const
 	return this->m_waterMaterial;
 }
 
-void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
+void Cesium3DTileset::ensure_tileset_loaded(bool isGeoreferenced)
 {
-	
-	bool isGeoreferenced = this->is_georeferenced(&this->m_georeference);
 	if (this->m_activeTileset == nullptr) {
 		if (isGeoreferenced) {
 			this->m_georeference->set_should_update_origin(true);
 			this->m_georeference->register_tileset_to_move_origin(this);
 		}
-		
 		this->load_tileset();
 	}
+}
+
+void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
+{
+	bool isGeoreferenced = this->is_georeferenced(&this->m_georeference);
+	this->ensure_tileset_loaded(isGeoreferenced);
 
 	//Get the camera view state
 	Viewport* currentViewport = get_viewport();
@@ -437,9 +443,84 @@ void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
 		horizontalFOV,
 		verticalFOV
 	);
+	this->select_tiles({ currentViewState });
+}
 
+void Cesium3DTileset::update_tileset_views(const Array& cameras)
+{
+	bool isGeoreferenced = this->is_georeferenced(&this->m_georeference);
+	std::vector<Cesium3DTilesSelection::ViewState> views;
+	views.reserve(cameras.size());
+	for (int64_t i = 0; i < cameras.size(); i++) {
+		Camera3D* cam = Object::cast_to<Camera3D>(cameras[i].operator Object*());
+		if (cam == nullptr || !cam->is_inside_tree() || cam->get_viewport() == nullptr) {
+			continue;
+		}
+		Vector2 viewportSize = cam->get_viewport()->get_visible_rect().get_size();
+		if (viewportSize.x < 1.0 || viewportSize.y < 1.0) {
+			continue;
+		}
+		const Transform3D camTransform = cam->get_global_transform();
+		const Basis camBasis = camTransform.basis.orthonormalized();
+		glm::dvec3 position;
+		glm::dvec3 direction;
+		glm::dvec3 up;
+		if (isGeoreferenced) {
+			// The georeference only rotates (and scales) the engine frame: engine (0, 0, 0) is
+			// the origin's ECEF position. Add the camera's offset in double precision, so
+			// cameras away from the origin keep millimetre accuracy.
+			const Basis engineToEcef = this->m_georeference->get_tx_engine_to_ecef().basis;
+			position = this->m_georeference->get_ecef_position() + CesiumMathUtils::to_glm_dvec3(engineToEcef.xform(camTransform.origin));
+			direction = glm::normalize(CesiumMathUtils::to_glm_dvec3(engineToEcef.xform(-camBasis.get_column(Vector3::AXIS_Z))));
+			up = glm::normalize(CesiumMathUtils::to_glm_dvec3(engineToEcef.xform(camBasis.get_column(Vector3::AXIS_Y))));
+		}
+		else {
+			position = CesiumMathUtils::to_glm_dvec3(camTransform.origin);
+			direction = glm::normalize(CesiumMathUtils::to_glm_dvec3(-camBasis.get_column(Vector3::AXIS_Z)));
+			up = glm::normalize(CesiumMathUtils::to_glm_dvec3(camBasis.get_column(Vector3::AXIS_Y)));
+		}
+
+		// The frustum extents at unit distance, read from the camera's own projection: covers
+		// perspective (either keep-aspect mode) and off-axis frustum cameras alike.
+		const Projection projection = cam->get_camera_projection();
+		const double p00 = projection.columns[0].x;
+		const double p11 = projection.columns[1].y;
+		const double p20 = projection.columns[2].x;
+		const double p21 = projection.columns[2].y;
+		const glm::dmat4 viewMatrix = CesiumGeometry::Transforms::createViewMatrix(position, direction, up);
+		glm::dmat4 projectionMatrix;
+		if (cam->get_projection() == Camera3D::PROJECTION_ORTHOGONAL) {
+			const double halfW = 1.0 / p00;
+			const double halfH = 1.0 / p11;
+			const double cx = -projection.columns[3].x * halfW;
+			const double cy = -projection.columns[3].y * halfH;
+			projectionMatrix = CesiumGeometry::Transforms::createOrthographicMatrix(
+					cx - halfW, cx + halfW, cy - halfH, cy + halfH, 1.0, std::numeric_limits<double>::infinity());
+		}
+		else {
+			const double halfW = 1.0 / p00;
+			const double halfH = 1.0 / p11;
+			const double cx = p20 * halfW;
+			const double cy = p21 * halfH;
+			projectionMatrix = CesiumGeometry::Transforms::createPerspectiveMatrix(
+					cx - halfW, cx + halfW, cy - halfH, cy + halfH, 1.0, std::numeric_limits<double>::infinity());
+		}
+		views.emplace_back(viewMatrix, projectionMatrix, glm::dvec2(viewportSize.x, viewportSize.y));
+	}
+	if (views.empty()) {
+		return;
+	}
+	this->ensure_tileset_loaded(isGeoreferenced);
+	this->select_tiles(views);
+}
+
+void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::ViewState>& views)
+{
+	if (this->m_activeTileset == nullptr) {
+		return;
+	}
 	auto start = std::chrono::steady_clock::now();
-	const Cesium3DTilesSelection::ViewUpdateResult& updateResult = this->m_activeTileset->updateViewGroup(this->m_activeTileset->getDefaultViewGroup(), { currentViewState });
+	const Cesium3DTilesSelection::ViewUpdateResult& updateResult = this->m_activeTileset->updateViewGroup(this->m_activeTileset->getDefaultViewGroup(), views);
 	this->m_frameStats.viewMs = ms_since(start);
 	start = std::chrono::steady_clock::now();
 	this->m_pendingStats = FrameStats();
@@ -770,6 +851,7 @@ void Cesium3DTileset::_bind_methods()
 #pragma region Public methods
 	ClassDB::bind_method(D_METHOD("is_initial_loading_finished"), &Cesium3DTileset::is_initial_loading_finished);
 	ClassDB::bind_method(D_METHOD("update_tileset", "camera_transform"), &Cesium3DTileset::update_tileset);
+	ClassDB::bind_method(D_METHOD("update_tileset_views", "cameras"), &Cesium3DTileset::update_tileset_views);
 	ClassDB::bind_method(D_METHOD("get_frame_stats"), &Cesium3DTileset::get_frame_stats);
 	ClassDB::bind_method(D_METHOD("set_debug_bounding_volumes_func", "onTileDrawn"), &Cesium3DTileset::set_debug_boundig_volumes_func);
 	ClassDB::bind_method(D_METHOD("free_tile"), &Cesium3DTileset::free_tile);

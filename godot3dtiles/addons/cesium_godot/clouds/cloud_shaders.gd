@@ -361,13 +361,23 @@ void main() {
 		return;
 	}
 	// Neighbourhood statistics of this frame (premultiplied colour + alpha)
+	// and opacity-weighted first-hit distance (the composite cuts the clouds with it against
+	// the scene depth; unfiltered, terrain inside a cloud shows through in the jitter pattern)
 	vec4 m1 = vec4(0.0);
 	vec4 m2 = vec4(0.0);
+	float hit_sum = 0.0;
+	float hit_weight = 0.0;
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
-			vec4 s = texelFetch(raw_color, clamp(id + ivec2(x, y), ivec2(0), size - 1), 0);
+			ivec2 q = clamp(id + ivec2(x, y), ivec2(0), size - 1);
+			vec4 s = texelFetch(raw_color, q, 0);
 			m1 += s;
 			m2 += s * s;
+			float hit = texelFetch(raw_data, q, 0).x;
+			if (hit < 1e29 && s.a > 0.0) {
+				hit_sum += hit * s.a;
+				hit_weight += s.a;
+			}
 		}
 	}
 	m1 /= 9.0;
@@ -375,6 +385,7 @@ void main() {
 	vec4 sigma = sqrt(max(m2 - m1 * m1, vec4(0.0)));
 	vec4 current = m1;
 	vec4 data = texelFetch(raw_data, id, 0);
+	data.x = hit_weight > 0.0 ? hit_sum / hit_weight : 1e30;
 	float mean_depth = data.y;
 
 	float history_weight = c.display.y;
@@ -395,6 +406,9 @@ void main() {
 				hist = clamp(hist, lo, hi);
 				current = mix(current, hist, history_weight);
 				data.y = mix(mean_depth, hist_data.y, history_weight);
+				if (data.x < 1e29 && hist_data.x < 1e29) {
+					data.x = mix(data.x, hist_data.x, history_weight);
+				}
 			}
 		}
 	}

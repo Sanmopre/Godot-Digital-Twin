@@ -7,6 +7,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Local geospatial tilesets.** Loads `tileset.json` tilesets (CDB exports, photogrammetry, city models) from `res://`, `user://` or any path on disk, with level-of-detail selection, worker-thread loading, vertex colours and per-feature metadata.
 - **Globe-accurate placement.** A georeference keeps the world origin at the camera, so content stays precise anywhere on Earth.
 - **GeoCamera.** A fly camera that stores its position as latitude / longitude / height.
+- **Multi-view.** Any number of `GeoViewCamera`s, each in its own viewport, at different places and angles, with symmetric or off-axis frustums (display channels). Tiles are selected for all of them together.
 - **Atmosphere.** Physically based sky, haze over distant terrain, sunsets, twilight and moonlit nights, with automatic exposure.
 - **Celestial clock.** Real sun and moon positions (including the moon phase) and ~9000 real stars for any date and time.
 - **Volumetric clouds.** A cloud layer lit by the sun, moon and sky, drifting with the wind.
@@ -69,6 +70,8 @@ python link_addon.py      # links ../godot3dtiles/addons/cesium_godot into the p
 godot --path .            # or open test_project/project.godot in the editor
 # Headless smoke test (exit code 0 = tiles loaded and visible):
 godot --headless --path . --script res://tests/smoke_local_tileset.gd
+godot --headless --path . --script res://tests/test_multiview.gd   # multi-view cameras
+godot --path . res://scenes/multiview_demo.tscn                     # multi-view demo
 ```
 
 See [`test_project/README.md`](test_project/README.md) for details.
@@ -157,13 +160,34 @@ var enu := camera.get_enu_basis()       # [east, north, up] in engine space
 
 Turn `fly_controls` off to drive it entirely from your own code. Its `moved` signal fires when the position changes. Near/far default to 1 m / 3000 km.
 
+### Multi-view: GeoViewCamera
+
+`GeoViewCamera` (`scripts/camera_controllers/geo_view_camera.gd`) is a camera for extra viewports: put each one in a `SubViewport` (it shares the main `World3D`) and show it with a `SubViewportContainer` or a `ViewportTexture`. Add as many as you need.
+
+- **Placement.** Either geodetic (`latitude`, `longitude`, `height`, `heading`, `pitch`, `roll`), or attached: set `anchor` to a `GeoCamera`, another `GeoViewCamera` or any `Node3D` (a vehicle), and `anchor_offset` (metres: x right, y up, z forward) and `heading` / `pitch` / `roll` become relative to it. Display channels of one eyepoint are attached cameras with different headings or frustums.
+- **Frustum.** `SYMMETRIC` uses the camera's own `fov` / `keep_aspect`. `ASYMMETRIC` takes `left_angle`, `right_angle`, `bottom_angle` and `top_angle` (degrees from the view axis, negative for an edge on the other side of it), or `set_frustum_angles()`. Size the viewport with `get_frustum_aspect()` to honour all four angles.
+- **Floating origin.** There is one origin per scene. A `GeoCamera` drives it if there is one; otherwise set `drive_origin` on one geodetic `GeoViewCamera`, or keep the georeference origin fixed. Other cameras are placed relative to it in double precision: keep them within a few tens of kilometres of it.
+- **Tiles.** A `GeoViews` node (added automatically) updates each tileset once per frame with every camera that renders (current camera of an updating viewport, `select_tiles` on), through `Cesium3DTileset.update_tileset_views(cameras)`.
+- **Atmosphere.** Haze and volumetric clouds are computed per camera (the clouds keep their temporal history per viewport). The sky dome and the exposure are computed at the origin.
+
+```gdscript
+var cam := GeoViewCamera.new()
+cam.anchor = $GeoCamera                          # follow the main eyepoint
+cam.set_frustum_angles(60.0, -20.0, 15.0, 15.0)  # left channel: -60..-20 degrees
+var viewport := SubViewport.new()
+viewport.size = Vector2i(roundi(300 * cam.get_frustum_aspect()), 300)
+viewport.add_child(cam)
+$Views.add_child(viewport)                       # e.g. inside a SubViewportContainer
+```
+
+Each extra viewport is a full render (shadows, haze, clouds), so the cost grows with the number and size of the views. `test_project/scenes/multiview_demo.tscn` shows three channels and a fixed camera.
+
 Writing your own camera instead? It must do what `GeoCamera` does every frame:
 
 ```gdscript
 georeference.set_origin_lla(latitude, longitude, height)  # move the origin, not the camera
 camera.global_position = Vector3.ZERO                     # only rotate the camera
-for tileset in tilesets:
-    tileset.update_tileset(georeference.get_tx_engine_to_ecef() * camera.global_transform)
+tileset.update_tileset_views([camera])                    # once per frame, all cameras
 ```
 
 ### Scene setup
