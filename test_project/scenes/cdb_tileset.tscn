@@ -1,11 +1,11 @@
 [gd_scene format=3 uid="uid://cllpu8yqw68xa"]
 
-[ext_resource type="Script" uid="uid://dgodi17jm1khn" path="res://addons/cesium_godot/atmosphere/celestial_clock.gd" id="1_5vhl0"]
-[ext_resource type="Script" uid="uid://f2r1ltsd05tr" path="res://addons/cesium_godot/atmosphere/celestial_lights.gd" id="2_mhw11"]
-[ext_resource type="Script" uid="uid://doksre6jgiknv" path="res://addons/cesium_godot/atmosphere/atmosphere.gd" id="3_v6pvk"]
-[ext_resource type="Script" uid="uid://b4yol28571ihw" path="res://addons/cesium_godot/atmosphere/atmosphere_parameters.gd" id="4_hhtvk"]
-[ext_resource type="Script" uid="uid://boixhp733fjix" path="res://addons/cesium_godot/clouds/volumetric_clouds.gd" id="5_doq1f"]
-[ext_resource type="Script" uid="uid://bdt0iq56vk0rv" path="res://scripts/geo_fly_camera.gd" id="6_ourjv"]
+[ext_resource type="Script" path="res://addons/cesium_godot/atmosphere/celestial_clock.gd" id="1_5vhl0"]
+[ext_resource type="Script" path="res://addons/cesium_godot/atmosphere/celestial_lights.gd" id="2_mhw11"]
+[ext_resource type="Script" path="res://addons/cesium_godot/atmosphere/atmosphere.gd" id="3_v6pvk"]
+[ext_resource type="Script" path="res://addons/cesium_godot/atmosphere/atmosphere_parameters.gd" id="4_hhtvk"]
+[ext_resource type="Script" path="res://addons/cesium_godot/clouds/volumetric_clouds.gd" id="5_doq1f"]
+[ext_resource type="Script" path="res://scripts/geo_fly_camera.gd" id="6_ourjv"]
 [ext_resource type="Material" path="res://addons/cesium_godot/water/realistic_water_material.tres" id="7_water"]
 
 [sub_resource type="PhysicalSkyMaterial" id="PhysicalSkyMaterial_0vrdt"]
