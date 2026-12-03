@@ -9,10 +9,12 @@
 #include "glm/fwd.hpp"
 #include "godot_cpp/core/error_macros.hpp"
 #include <godot_cpp/core/object.hpp>
+#include <chrono>
 #include <memory>
 
 #if defined(CESIUM_GD_EXT)
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/multi_mesh_instance3d.hpp>
 #elif defined(CESIUM_GD_MODULE)
 #include "scene/3d/mesh_instance_3d.h"
 using namespace godot;
@@ -49,7 +51,11 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 	const CesiumGltf::Model* model = std::get_if<CesiumGltf::Model>(&tileLoadResult.contentKind);
 	void* loadResult = nullptr;
 	if (model != nullptr) {
-		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform);
+		TileBuildOptions options;
+		options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
+		options.cellSize = this->m_tileset->get_instancing_cell_size();
+		options.cache = &this->m_cache;
+		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, options);
 		loadResult = data.release();
 	}
 	return asyncSystem.createResolvedFuture(TileLoadResultAndRenderResources{ std::move(tileLoadResult), loadResult });
@@ -61,15 +67,32 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		return nullptr;
 	}
 	std::unique_ptr<TileBuildData> data(static_cast<TileBuildData*>(pLoadThreadResult));
+	const auto start = std::chrono::steady_clock::now();
+	struct Report {
+		Cesium3DTileset* tileset;
+		std::chrono::steady_clock::time_point start;
+		~Report() { tileset->count_tile_created(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()); }
+	} report{ this->m_tileset, start };
 
-	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, this->m_tileset->get_ignore_khr_materials_unlit());
-	if (meshes.empty()) {
+	auto resources = std::make_unique<TileRenderResources>();
+	TileMaterialOptions materialOptions;
+	materialOptions.ignoreUnlit = this->m_tileset->get_ignore_khr_materials_unlit();
+	materialOptions.waterMaterial = this->m_tileset->get_water_material();
+	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
+	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
+	if (meshes.empty() && multimeshes.empty()) {
+		for (const std::string& key : resources->cacheKeys) {
+			this->m_cache.release(key);
+		}
 		return nullptr;
 	}
 
+	// A tile with only instanced content keeps a null mesh
 	Cesium3DTile* instance = memnew(Cesium3DTile);
 	instance->set_tileset_no_reparent(this->m_tileset);
-	instance->set_mesh(meshes[0]);
+	if (!meshes.empty()) {
+		instance->set_mesh(meshes[0]);
+	}
 	for (size_t i = 1; i < meshes.size(); ++i) {
 		// Tiles with more than 256 surfaces
 		MeshInstance3D* extra = memnew(MeshInstance3D);
@@ -84,7 +107,20 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	instance->set_original_position(data->anchorEcef);
 
 	if (this->m_tileset->get_create_physics_meshes()) {
+		// From the tile mesh only: no collision for instanced content (trees)
 		instance->generate_tile_collision();
+	}
+
+	if (!multimeshes.empty()) {
+		// MultiMeshInstance3D children follow the tile's position and visibility
+		Node3D* batches = memnew(Node3D);
+		batches->set_name(Cesium3DTile::INSTANCED_BATCHES_NODE_NAME);
+		instance->add_child(batches);
+		for (const Ref<MultiMesh>& multimesh : multimeshes) {
+			MultiMeshInstance3D* batch = memnew(MultiMeshInstance3D);
+			batch->set_multimesh(multimesh);
+			batches->add_child(batch);
+		}
 	}
 
 	const Cesium3DTilesSelection::TileRenderContent* pRenderContent = tile.getContent().getRenderContent();
@@ -93,7 +129,8 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		instance->add_metadata(&model, model.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>());
 	}
 
-	return new TileRenderResources{ instance->get_instance_id() };
+	resources->nodeId = instance->get_instance_id();
+	return resources.release();
 }
 
 void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void* pMainThreadResult) noexcept
@@ -105,9 +142,18 @@ void GodotPrepareRenderResources::free(Tile& tile, void* pLoadThreadResult, void
 		// The node may already be gone (e.g. freed together with the tileset)
 		Cesium3DTile* instance = get_tile_node(pMainThreadResult);
 		if (instance != nullptr) {
-			instance->queue_free();
+			// Tiles out of view are detached from the tree (see Cesium3DTileset::despawn_tile)
+			if (instance->is_inside_tree()) {
+				instance->queue_free();
+			} else {
+				memdelete(instance);
+			}
 		}
-		delete static_cast<TileRenderResources*>(pMainThreadResult);
+		auto* resources = static_cast<TileRenderResources*>(pMainThreadResult);
+		for (const std::string& key : resources->cacheKeys) {
+			this->m_cache.release(key);
+		}
+		delete resources;
 	}
 }
 

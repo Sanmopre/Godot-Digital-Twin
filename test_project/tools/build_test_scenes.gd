@@ -83,6 +83,8 @@ func _build_geo_scene(path: String, url: String) -> bool:
 	# CDB terrain is KHR_materials_unlit without normals: light it for the day/night cycle
 	tileset.ignore_khr_materials_unlit = true
 	tileset.generate_missing_normals_smooth = true
+	# Surfaces whose glTF material has extras.water (the water layer) get the water shader
+	tileset.water_material = load("res://addons/cesium_godot/water/realistic_water_material.tres")
 	_add(georef, tileset, root)
 
 	var lights := CelestialLights.new()

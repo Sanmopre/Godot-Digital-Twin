@@ -6,6 +6,7 @@
 
 #if defined(CESIUM_GD_EXT)
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/multi_mesh.hpp>
 #include <godot_cpp/classes/surface_tool.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
 #include <godot_cpp/core/error_macros.hpp>
@@ -31,6 +32,8 @@ using namespace godot;
 
 #include <CesiumGltfReader/GltfReader.h>
 #include "Utils/CesiumGDTextureLoader.h"
+#include "Utils/TileResourceCache.h"
+#include "CesiumGeospatial/Ellipsoid.h"
 #include "CesiumGltf/ExtensionCesiumRTC.h"
 #include "CesiumGltf/ExtensionKhrTextureTransform.h"
 #include <CesiumGltf/ExtensionKhrMaterialsUnlit.h>
@@ -41,7 +44,11 @@ using namespace godot;
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <cmath>
+#include <cstdio>
 #include <limits>
+#include <map>
+#include <tuple>
 #include <optional>
 #include <unordered_map>
 #include <variant>
@@ -346,6 +353,8 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	}
 	result.alphaCutoff = static_cast<float>(material.alphaCutoff);
 	result.doubleSided = material.doubleSided;
+	auto waterIt = material.extras.find("water");
+	result.water = waterIt != material.extras.end() && waterIt->second.isBool() && waterIt->second.getBool();
 	return result;
 }
 
@@ -444,58 +453,304 @@ struct PrimitiveInstance {
 	glm::dmat4 transform; // glTF local -> ECEF
 };
 
+/// Bakes one glTF primitive, transformed by `local`, into the matching surface of
+/// `surfaces` (same material and vertex layout), creating it if needed.
+void bake_primitive(const Model& model, const MeshPrimitive& primitive, const glm::dmat4& local, std::vector<TileSurfaceData>& surfaces, std::vector<uint32_t>& indices) {
+	PositionAccessorType positions = getPositionAccessorView(model, primitive);
+	if (positions.status() != AccessorViewStatus::Valid || positions.size() == 0) {
+		return;
+	}
+	const int64_t vertexCount = positions.size();
+	if (!read_indices(model, primitive, vertexCount, indices) || indices.empty()) {
+		return;
+	}
+
+	NormalAccessorType normals = getNormalAccessorView(model, primitive);
+	const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == vertexCount;
+	TexCoordAccessorType uv0 = getTexCoordAccessorView(model, primitive, 0);
+	const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == vertexCount &&
+			std::visit(StatusFromAccessor{}, uv0) == AccessorViewStatus::Valid;
+	TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
+	const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
+			std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
+	// COLOR_0 is linear in glTF. Godot treats vertex colors as linear too
+	// (unless FLAG_SRGB_VERTEX_COLOR is set), so pass them through unchanged.
+	std::vector<Color> colors;
+	auto colorIt = primitive.attributes.find("COLOR_0");
+	if (colorIt != primitive.attributes.end()) {
+		const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
+		if (accessor != nullptr) {
+			read_vertex_colors(model, *accessor, vertexCount, colors);
+		}
+	}
+	const bool hasColors = !colors.empty();
+
+	const Mesh::PrimitiveType primitiveType = godot_primitive_type(primitive.mode);
+	const int32_t materialIndex = primitive.material >= 0 && primitive.material < static_cast<int32_t>(model.materials.size()) ? primitive.material : -1;
+
+	// Merge into an existing surface with the same material and layout
+	TileSurfaceData* surface = nullptr;
+	for (TileSurfaceData& s : surfaces) {
+		if (s.materialIndex == materialIndex && s.primitiveType == primitiveType && s.hasNormals == hasNormals &&
+				s.hasUv0 == hasUv0 && s.hasUv1 == hasUv1 && s.hasColors == hasColors) {
+			surface = &s;
+			break;
+		}
+	}
+	if (surface == nullptr) {
+		TileSurfaceData& s = surfaces.emplace_back();
+		s.primitiveType = primitiveType;
+		s.materialIndex = materialIndex;
+		s.hasNormals = hasNormals;
+		s.hasUv0 = hasUv0;
+		s.hasUv1 = hasUv1;
+		s.hasColors = hasColors;
+		surface = &s;
+	}
+
+	const glm::dmat3 linear(local);
+	const glm::dmat3 normalMatrix = glm::transpose(glm::inverse(linear));
+	const bool mirrored = glm::determinant(linear) < 0.0;
+
+	const int64_t baseVertex = surface->vertices.size();
+	surface->vertices.resize(baseVertex + vertexCount);
+	Vector3* outVertices = surface->vertices.ptrw() + baseVertex;
+	for (int64_t i = 0; i < vertexCount; ++i) {
+		const auto& v = positions[i].value;
+		const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
+		outVertices[i] = Vector3(pos.x, pos.y, pos.z);
+	}
+	if (hasNormals) {
+		surface->normals.resize(baseVertex + vertexCount);
+		Vector3* outNormals = surface->normals.ptrw() + baseVertex;
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			const auto& n = normals[i].value;
+			glm::dvec3 normal = normalMatrix * glm::dvec3(n[0], n[1], n[2]);
+			const double len = glm::length(normal);
+			normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
+			outNormals[i] = Vector3(normal.x, normal.y, normal.z);
+		}
+	}
+	auto appendUvs = [&](const TexCoordAccessorType& view, PackedVector2Array& out) {
+		out.resize(baseVertex + vertexCount);
+		Vector2* outUvs = out.ptrw() + baseVertex;
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ i }, view);
+			outUvs[i] = uv ? Vector2(uv->x, uv->y) : Vector2();
+		}
+	};
+	if (hasUv0) {
+		appendUvs(uv0, surface->uv0);
+	}
+	if (hasUv1) {
+		appendUvs(uv1, surface->uv1);
+	}
+	if (hasColors) {
+		surface->colors.resize(baseVertex + vertexCount);
+		Color* outColors = surface->colors.ptrw() + baseVertex;
+		for (int64_t i = 0; i < vertexCount; ++i) {
+			outColors[i] = colors[i];
+		}
+	}
+
+	// glTF front faces are counter-clockwise, Godot's are clockwise. The
+	// ECEF -> engine basis is a pure rotation, so flip the winding once
+	// (unless the transform already mirrors the geometry).
+	const int64_t baseIndex = surface->indices.size();
+	surface->indices.resize(baseIndex + static_cast<int64_t>(indices.size()));
+	int32_t* outIndices = surface->indices.ptrw() + baseIndex;
+	const int32_t offset = static_cast<int32_t>(baseVertex);
+	if (primitiveType == Mesh::PRIMITIVE_TRIANGLES && !mirrored) {
+		for (size_t i = 0; i < indices.size(); i += 3) {
+			outIndices[i] = offset + static_cast<int32_t>(indices[i]);
+			outIndices[i + 1] = offset + static_cast<int32_t>(indices[i + 2]);
+			outIndices[i + 2] = offset + static_cast<int32_t>(indices[i + 1]);
+		}
+	} else {
+		for (size_t i = 0; i < indices.size(); ++i) {
+			outIndices[i] = offset + static_cast<int32_t>(indices[i]);
+		}
+	}
+}
+
+/// Centre of a primitive's POSITION bounds in its own frame, if it has positions.
+std::optional<glm::dvec3> primitive_local_center(const Model& model, const MeshPrimitive& primitive) {
+	auto posIt = primitive.attributes.find("POSITION");
+	if (posIt == primitive.attributes.end()) {
+		return std::nullopt;
+	}
+	const Accessor* accessor = Model::getSafe(&model.accessors, posIt->second);
+	if (accessor == nullptr) {
+		return std::nullopt;
+	}
+	if (accessor->min.size() == 3 && accessor->max.size() == 3) {
+		return glm::dvec3(
+				(accessor->min[0] + accessor->max[0]) * 0.5,
+				(accessor->min[1] + accessor->max[1]) * 0.5,
+				(accessor->min[2] + accessor->max[2]) * 0.5);
+	}
+	PositionAccessorType view = getPositionAccessorView(model, primitive);
+	if (view.status() != AccessorViewStatus::Valid || view.size() == 0) {
+		return std::nullopt;
+	}
+	return glm::dvec3(view[0].value[0], view[0].value[1], view[0].value[2]);
+}
+
+// FNV-1a, for prototype keys of meshes the tileset gives no explicit key.
+constexpr uint64_t FNV_OFFSET = 1469598103934665603ull;
+void hash_bytes(uint64_t& hash, const void* data, size_t size) {
+	const uint8_t* bytes = static_cast<const uint8_t*>(data);
+	for (size_t i = 0; i < size; ++i) {
+		hash = (hash ^ bytes[i]) * 1099511628211ull;
+	}
+}
+template <typename T>
+void hash_value(uint64_t& hash, const T& value) {
+	hash_bytes(hash, &value, sizeof(T));
+}
+template <typename A>
+void hash_array(uint64_t& hash, const A& array) {
+	const int64_t size = array.size();
+	hash_value(hash, size);
+	if (size > 0) {
+		hash_bytes(hash, array.ptr(), static_cast<size_t>(size) * sizeof(array.ptr()[0]));
+	}
+}
+
+std::string hex(uint64_t value) {
+	char buffer[17];
+	snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(value));
+	return buffer;
+}
+
+/// extras.prototype (+ extras.prototype_version) of a glTF mesh, or "".
+std::string explicit_prototype_key(const CesiumGltf::Mesh& mesh) {
+	auto it = mesh.extras.find("prototype");
+	if (it == mesh.extras.end() || !it->second.isString()) {
+		return std::string();
+	}
+	std::string key = "x:" + it->second.getString();
+	auto versionIt = mesh.extras.find("prototype_version");
+	if (versionIt != mesh.extras.end() && versionIt->second.isNumber()) {
+		key += "#" + std::to_string(versionIt->second.getSafeNumberOrDefault<int64_t>(0));
+	}
+	return key;
+}
+
+std::string geometry_hash_key(const std::vector<TileSurfaceData>& surfaces) {
+	uint64_t hash = FNV_OFFSET;
+	for (const TileSurfaceData& s : surfaces) {
+		hash_value(hash, static_cast<int32_t>(s.primitiveType));
+		const uint8_t flags = (s.hasNormals ? 1 : 0) | (s.hasUv0 ? 2 : 0) | (s.hasUv1 ? 4 : 0) | (s.hasColors ? 8 : 0);
+		hash_value(hash, flags);
+		hash_array(hash, s.vertices);
+		hash_array(hash, s.normals);
+		hash_array(hash, s.uv0);
+		hash_array(hash, s.uv1);
+		hash_array(hash, s.colors);
+		hash_array(hash, s.indices);
+	}
+	return "h:" + hex(hash);
+}
+
+AABB surfaces_aabb(const std::vector<TileSurfaceData>& surfaces) {
+	AABB aabb;
+	bool first = true;
+	for (const TileSurfaceData& s : surfaces) {
+		const Vector3* v = s.vertices.ptr();
+		for (int64_t i = 0; i < s.vertices.size(); ++i) {
+			if (first) {
+				aabb = AABB(v[i], Vector3());
+				first = false;
+			} else {
+				aabb.expand_to(v[i]);
+			}
+		}
+	}
+	return aabb;
+}
+
+/// One glTF node drawn with EXT_mesh_gpu_instancing.
+struct InstancedNode {
+	const CesiumGltf::Mesh* mesh;
+	glm::dmat4 toEcef; // node frame -> ECEF
+	std::vector<glm::dmat4> instances; // in the node frame
+};
+
+/// Per-node state while walking the scene: either instanced (index into the
+/// instanced nodes) or flattened (with its instances, possibly none).
+struct NodeState {
+	int64_t instancedIndex = -1;
+	std::vector<glm::dmat4> instances;
+};
+
 } // namespace
 
-std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform) {
+std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options) {
 	auto data = std::make_unique<TileBuildData>();
 
 	// ECEF <- tile <- RTC center <- glTF up axis (Y-up -> Z-up) <- node hierarchy
 	glm::dmat4 rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, tileTransform);
 	rootTransform = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, rootTransform);
 
-	std::vector<PrimitiveInstance> primitives;
-	model.forEachPrimitiveInScene(-1, [&](const Model& gltf, const CesiumGltf::Node& node, const CesiumGltf::Mesh&, const MeshPrimitive& primitive, const glm::dmat4& nodeTransform) {
+	std::vector<PrimitiveInstance> primitives; // flattened
+	std::vector<InstancedNode> instancedNodes;
+	std::unordered_map<const CesiumGltf::Node*, NodeState> nodes;
+	model.forEachPrimitiveInScene(-1, [&](const Model& gltf, const CesiumGltf::Node& node, const CesiumGltf::Mesh& mesh, const MeshPrimitive& primitive, const glm::dmat4& nodeTransform) {
 		const glm::dmat4 toEcef = rootTransform * nodeTransform;
-		std::vector<glm::dmat4> instances = read_gpu_instances(gltf, node);
-		if (instances.empty()) {
+		auto it = nodes.find(&node);
+		if (it == nodes.end()) {
+			NodeState state;
+			state.instances = read_gpu_instances(gltf, node);
+			bool mirrored = false;
+			for (const glm::dmat4& instance : state.instances) {
+				mirrored = mirrored || glm::determinant(glm::dmat3(toEcef * instance)) < 0.0;
+			}
+			// A prototype is baked once with the winding flipped for non-mirrored
+			// instances, so nodes with a negative-scale instance are flattened.
+			if (options.instancing && !state.instances.empty() && !mirrored) {
+				state.instancedIndex = static_cast<int64_t>(instancedNodes.size());
+				instancedNodes.push_back({ &mesh, toEcef, std::move(state.instances) });
+				state.instances.clear();
+			}
+			it = nodes.emplace(&node, std::move(state)).first;
+		}
+		const NodeState& state = it->second;
+		if (state.instancedIndex >= 0) {
+			return; // the prototype is baked from the whole mesh below
+		}
+		if (state.instances.empty()) {
 			primitives.push_back({ &primitive, toEcef });
 			return;
 		}
-		for (const glm::dmat4& instance : instances) {
+		for (const glm::dmat4& instance : state.instances) {
 			primitives.push_back({ &primitive, toEcef * instance });
 		}
 	});
-	if (primitives.empty()) {
+	if (primitives.empty() && instancedNodes.empty()) {
 		return data;
 	}
 
-	// Anchor: average of the primitive centers, so float offsets stay small
+	// Anchor: average of the primitive (and instance) centers, so float offsets stay small
 	glm::dvec3 anchorSum(0.0);
-	int32_t anchorCount = 0;
+	int64_t anchorCount = 0;
 	for (const PrimitiveInstance& p : primitives) {
-		auto posIt = p.primitive->attributes.find("POSITION");
-		if (posIt == p.primitive->attributes.end()) {
-			continue;
+		if (std::optional<glm::dvec3> center = primitive_local_center(model, *p.primitive)) {
+			anchorSum += glm::dvec3(p.transform * glm::dvec4(*center, 1.0));
+			anchorCount++;
 		}
-		const Accessor* accessor = Model::getSafe(&model.accessors, posIt->second);
-		if (accessor == nullptr) {
-			continue;
-		}
-		glm::dvec3 localCenter(0.0);
-		if (accessor->min.size() == 3 && accessor->max.size() == 3) {
-			localCenter = glm::dvec3(
-					(accessor->min[0] + accessor->max[0]) * 0.5,
-					(accessor->min[1] + accessor->max[1]) * 0.5,
-					(accessor->min[2] + accessor->max[2]) * 0.5);
-		} else {
-			PositionAccessorType view = getPositionAccessorView(model, *p.primitive);
-			if (view.status() != AccessorViewStatus::Valid || view.size() == 0) {
+	}
+	for (const InstancedNode& n : instancedNodes) {
+		for (const MeshPrimitive& primitive : n.mesh->primitives) {
+			std::optional<glm::dvec3> center = primitive_local_center(model, primitive);
+			if (!center) {
 				continue;
 			}
-			localCenter = glm::dvec3(view[0].value[0], view[0].value[1], view[0].value[2]);
+			for (const glm::dmat4& instance : n.instances) {
+				anchorSum += glm::dvec3(n.toEcef * instance * glm::dvec4(*center, 1.0));
+				anchorCount++;
+			}
 		}
-		anchorSum += glm::dvec3(p.transform * glm::dvec4(localCenter, 1.0));
-		anchorCount++;
 	}
 	if (anchorCount == 0) {
 		return data;
@@ -503,155 +758,239 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	data->anchorEcef = anchorSum / static_cast<double>(anchorCount);
 	const glm::dmat4 toAnchor = glm::translate(glm::dmat4(1.0), -data->anchorEcef);
 
-	// Materials and the images they use
+	// Materials and the images they use. An image that already has a shared
+	// texture is not converted again (the main thread reuses the texture).
 	std::vector<bool> usedImages(model.images.size(), false);
 	data->materials.reserve(model.materials.size());
 	for (const CesiumGltf::Material& material : model.materials) {
 		data->materials.push_back(extract_material(model, material, usedImages));
 	}
 	data->images.resize(model.images.size());
+	data->imageAssets.resize(model.images.size());
 	for (size_t i = 0; i < model.images.size(); ++i) {
-		if (usedImages[i] && model.images[i].pAsset != nullptr) {
-			data->images[i] = to_godot_image(*model.images[i].pAsset);
+		const CesiumGltf::Image& image = model.images[i];
+		if (!usedImages[i] || image.pAsset == nullptr) {
+			continue;
+		}
+		data->imageAssets[i] = image.pAsset;
+		if (options.cache == nullptr || !options.cache->is_image_cached(image.pAsset.get())) {
+			data->images[i] = to_godot_image(*image.pAsset);
 		}
 	}
 
 	std::vector<uint32_t> indices;
 	for (const PrimitiveInstance& p : primitives) {
-		const MeshPrimitive& primitive = *p.primitive;
-		PositionAccessorType positions = getPositionAccessorView(model, primitive);
-		if (positions.status() != AccessorViewStatus::Valid || positions.size() == 0) {
+		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
+	}
+
+	if (instancedNodes.empty()) {
+		return data;
+	}
+
+	// Prototypes: each instanced glTF mesh baked once, in its own frame
+	std::unordered_map<const CesiumGltf::Mesh*, int32_t> prototypeOf;
+	for (const InstancedNode& n : instancedNodes) {
+		if (prototypeOf.count(n.mesh) != 0) {
 			continue;
 		}
-		const int64_t vertexCount = positions.size();
-		if (!read_indices(model, primitive, vertexCount, indices) || indices.empty()) {
+		PrototypeData prototype;
+		for (const MeshPrimitive& primitive : n.mesh->primitives) {
+			bake_primitive(model, primitive, glm::dmat4(1.0), prototype.surfaces, indices);
+		}
+		if (prototype.surfaces.empty()) {
+			prototypeOf[n.mesh] = -1;
 			continue;
 		}
+		prototype.key = explicit_prototype_key(*n.mesh);
+		if (prototype.key.empty()) {
+			prototype.key = geometry_hash_key(prototype.surfaces);
+		}
+		prototype.aabb = surfaces_aabb(prototype.surfaces);
+		prototypeOf[n.mesh] = static_cast<int32_t>(data->prototypes.size());
+		data->prototypes.push_back(std::move(prototype));
+	}
 
-		NormalAccessorType normals = getNormalAccessorView(model, primitive);
-		const bool hasNormals = normals.status() == AccessorViewStatus::Valid && normals.size() == vertexCount;
-		TexCoordAccessorType uv0 = getTexCoordAccessorView(model, primitive, 0);
-		const bool hasUv0 = std::visit(CountFromAccessor{}, uv0) == vertexCount &&
-				std::visit(StatusFromAccessor{}, uv0) == AccessorViewStatus::Valid;
-		TexCoordAccessorType uv1 = getTexCoordAccessorView(model, primitive, 1);
-		const bool hasUv1 = std::visit(CountFromAccessor{}, uv1) == vertexCount &&
-				std::visit(StatusFromAccessor{}, uv1) == AccessorViewStatus::Valid;
-		// COLOR_0 is linear in glTF. Godot treats vertex colors as linear too
-		// (unless FLAG_SRGB_VERTEX_COLOR is set), so pass them through unchanged.
-		std::vector<Color> colors;
-		auto colorIt = primitive.attributes.find("COLOR_0");
-		if (colorIt != primitive.attributes.end()) {
-			const Accessor* accessor = Model::getSafe(&model.accessors, colorIt->second);
-			if (accessor != nullptr) {
-				read_vertex_colors(model, *accessor, vertexCount, colors);
-			}
+	// Cells: square, in the local east/north plane at the anchor
+	glm::dvec3 east(1.0, 0.0, 0.0);
+	glm::dvec3 north(0.0, 1.0, 0.0);
+	if (glm::length(data->anchorEcef) > 1.0e5) {
+		const glm::dvec3 up = CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(data->anchorEcef);
+		const glm::dvec3 east0 = glm::cross(glm::dvec3(0.0, 0.0, 1.0), up);
+		if (glm::length(east0) > 1.0e-6) {
+			east = glm::normalize(east0);
+			north = glm::cross(up, east);
 		}
-		const bool hasColors = !colors.empty();
+	}
+	std::map<std::tuple<int32_t, int64_t, int64_t>, size_t> cellOf;
+	for (const InstancedNode& n : instancedNodes) {
+		const int32_t prototypeIndex = prototypeOf[n.mesh];
+		if (prototypeIndex < 0) {
+			continue;
+		}
+		const AABB& localAabb = data->prototypes[prototypeIndex].aabb;
+		const glm::dmat4 nodeToAnchor = toAnchor * n.toEcef;
+		for (const glm::dmat4& instance : n.instances) {
+			const glm::dmat4 m = nodeToAnchor * instance;
+			const glm::dvec3 origin(m[3]);
+			int64_t cx = 0;
+			int64_t cy = 0;
+			if (options.cellSize > 0.0) {
+				cx = static_cast<int64_t>(std::floor(glm::dot(origin, east) / options.cellSize));
+				cy = static_cast<int64_t>(std::floor(glm::dot(origin, north) / options.cellSize));
+			}
+			const auto key = std::make_tuple(prototypeIndex, cx, cy);
+			auto cellIt = cellOf.find(key);
+			if (cellIt == cellOf.end()) {
+				cellIt = cellOf.emplace(key, data->cells.size()).first;
+				data->cells.emplace_back().prototype = prototypeIndex;
+			}
+			InstanceCell& cell = data->cells[cellIt->second];
 
-		const Mesh::PrimitiveType primitiveType = godot_primitive_type(primitive.mode);
-		const int32_t materialIndex = primitive.material >= 0 && primitive.material < static_cast<int32_t>(model.materials.size()) ? primitive.material : -1;
+			// MultiMesh TRANSFORM_3D: rows of the 3x4 matrix (glm is column-major)
+			const int64_t base = cell.transforms.size();
+			cell.transforms.resize(base + 12);
+			float* out = cell.transforms.ptrw() + base;
+			for (int r = 0; r < 3; ++r) {
+				out[r * 4 + 0] = static_cast<float>(m[0][r]);
+				out[r * 4 + 1] = static_cast<float>(m[1][r]);
+				out[r * 4 + 2] = static_cast<float>(m[2][r]);
+				out[r * 4 + 3] = static_cast<float>(m[3][r]);
+			}
 
-		// Merge into an existing surface with the same material and layout
-		TileSurfaceData* surface = nullptr;
-		for (TileSurfaceData& s : data->surfaces) {
-			if (s.materialIndex == materialIndex && s.primitiveType == primitiveType && s.hasNormals == hasNormals &&
-					s.hasUv0 == hasUv0 && s.hasUv1 == hasUv1 && s.hasColors == hasColors) {
-				surface = &s;
-				break;
-			}
-		}
-		if (surface == nullptr) {
-			TileSurfaceData& s = data->surfaces.emplace_back();
-			s.primitiveType = primitiveType;
-			s.materialIndex = materialIndex;
-			s.hasNormals = hasNormals;
-			s.hasUv0 = hasUv0;
-			s.hasUv1 = hasUv1;
-			s.hasColors = hasColors;
-			surface = &s;
-		}
-
-		const glm::dmat4 local = toAnchor * p.transform;
-		const glm::dmat3 linear(local);
-		const glm::dmat3 normalMatrix = glm::transpose(glm::inverse(linear));
-		const bool mirrored = glm::determinant(linear) < 0.0;
-
-		const int64_t baseVertex = surface->vertices.size();
-		surface->vertices.resize(baseVertex + vertexCount);
-		Vector3* outVertices = surface->vertices.ptrw() + baseVertex;
-		for (int64_t i = 0; i < vertexCount; ++i) {
-			const auto& v = positions[i].value;
-			const glm::dvec3 pos(local * glm::dvec4(v[0], v[1], v[2], 1.0));
-			outVertices[i] = Vector3(pos.x, pos.y, pos.z);
-		}
-		if (hasNormals) {
-			surface->normals.resize(baseVertex + vertexCount);
-			Vector3* outNormals = surface->normals.ptrw() + baseVertex;
-			for (int64_t i = 0; i < vertexCount; ++i) {
-				const auto& n = normals[i].value;
-				glm::dvec3 normal = normalMatrix * glm::dvec3(n[0], n[1], n[2]);
-				const double len = glm::length(normal);
-				normal = len > 0.0 ? normal / len : glm::dvec3(0.0, 0.0, 1.0);
-				outNormals[i] = Vector3(normal.x, normal.y, normal.z);
-			}
-		}
-		auto appendUvs = [&](const TexCoordAccessorType& view, PackedVector2Array& out) {
-			out.resize(baseVertex + vertexCount);
-			Vector2* outUvs = out.ptrw() + baseVertex;
-			for (int64_t i = 0; i < vertexCount; ++i) {
-				std::optional<glm::dvec2> uv = std::visit(TexCoordFromAccessor{ i }, view);
-				outUvs[i] = uv ? Vector2(uv->x, uv->y) : Vector2();
-			}
-		};
-		if (hasUv0) {
-			appendUvs(uv0, surface->uv0);
-		}
-		if (hasUv1) {
-			appendUvs(uv1, surface->uv1);
-		}
-		if (hasColors) {
-			surface->colors.resize(baseVertex + vertexCount);
-			Color* outColors = surface->colors.ptrw() + baseVertex;
-			for (int64_t i = 0; i < vertexCount; ++i) {
-				outColors[i] = colors[i];
-			}
-		}
-
-		// glTF front faces are counter-clockwise, Godot's are clockwise. The
-		// ECEF -> engine basis is a pure rotation, so flip the winding once
-		// (unless the node transform already mirrors the geometry).
-		const int64_t baseIndex = surface->indices.size();
-		surface->indices.resize(baseIndex + static_cast<int64_t>(indices.size()));
-		int32_t* outIndices = surface->indices.ptrw() + baseIndex;
-		const int32_t offset = static_cast<int32_t>(baseVertex);
-		if (primitiveType == Mesh::PRIMITIVE_TRIANGLES && !mirrored) {
-			for (size_t i = 0; i < indices.size(); i += 3) {
-				outIndices[i] = offset + static_cast<int32_t>(indices[i]);
-				outIndices[i + 1] = offset + static_cast<int32_t>(indices[i + 2]);
-				outIndices[i + 2] = offset + static_cast<int32_t>(indices[i + 1]);
-			}
-		} else {
-			for (size_t i = 0; i < indices.size(); ++i) {
-				outIndices[i] = offset + static_cast<int32_t>(indices[i]);
-			}
+			const Transform3D xform(
+					Basis(Vector3(m[0][0], m[0][1], m[0][2]), Vector3(m[1][0], m[1][1], m[1][2]), Vector3(m[2][0], m[2][1], m[2][2])), // columns
+					Vector3(origin.x, origin.y, origin.z));
+			const AABB instanceAabb = xform.xform(localAabb);
+			cell.aabb = cell.instanceCount == 0 ? instanceAabb : cell.aabb.merge(instanceAabb);
+			cell.instanceCount++;
 		}
 	}
 	return data;
 }
 
-std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, bool ignoreUnlit) {
-	std::vector<Ref<ArrayMesh>> meshes;
+namespace {
 
-	std::vector<Ref<ImageTexture>> textures(data.images.size());
-	for (size_t i = 0; i < data.images.size(); ++i) {
-		if (data.images[i].is_valid()) {
-			textures[i] = ImageTexture::create_from_image(data.images[i]);
+/// Main-thread helper: textures and materials of one tile, shared through the cache.
+class SharedResources {
+public:
+	SharedResources(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& keys) :
+			m_data(data), m_options(options), m_cache(cache), m_keys(keys), m_textures(data.images.size()), m_texturesDone(data.images.size(), false) {}
+
+	Ref<Material> material(int32_t materialIndex, bool hasColors, bool hasNormals, Mesh::PrimitiveType primitiveType) {
+		TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
+				? m_data.materials[materialIndex]
+				: TileMaterialData();
+		if (materialData.water && m_options.waterMaterial.is_valid()) {
+			return m_options.waterMaterial; // not cached: the tileset holds it
 		}
+		if (m_options.ignoreUnlit) {
+			materialData.unlit = false;
+		}
+		// Lit geometry without normals cannot be shaded
+		const bool forceUnshaded = !hasNormals && primitiveType == Mesh::PRIMITIVE_TRIANGLES;
+
+		// Every texture the material uses is acquired with it, so a cached material
+		// never outlives the images its key refers to.
+		texture(materialData.baseColorImage);
+		texture(materialData.emissiveImage);
+
+		const std::string key = material_key(materialData, hasColors, forceUnshaded);
+		Ref<StandardMaterial3D> material = m_cache.acquire(key);
+		if (material.is_null()) {
+			material = create_material(materialData, hasColors, m_textures);
+			if (forceUnshaded) {
+				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+			}
+			m_cache.insert(key, material);
+		}
+		m_keys.push_back(key);
+		return material;
 	}
 
-	// Cache per (material, vertex colors)
-	std::unordered_map<int64_t, Ref<StandardMaterial3D>> materials;
-	const TileMaterialData defaultMaterial;
+	std::string material_key(const TileMaterialData& m, bool hasColors, bool forceUnshaded) const {
+		std::string key = "mat:";
+		auto append = [&](const auto& value) {
+			key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+		};
+		append(m.albedo);
+		append(image_identity(m.baseColorImage));
+		append(m.baseColorRepeat);
+		append(m.metallic);
+		append(m.roughness);
+		append(m.emissive);
+		append(image_identity(m.emissiveImage));
+		append(m.unlit);
+		append(m.alphaMode);
+		append(m.alphaCutoff);
+		append(m.doubleSided);
+		append(hasColors);
+		append(forceUnshaded);
+		return key;
+	}
+
+private:
+	const void* image_identity(int32_t imageIndex) const {
+		return imageIndex >= 0 && imageIndex < static_cast<int32_t>(m_data.imageAssets.size()) ? m_data.imageAssets[imageIndex].get() : nullptr;
+	}
+
+	void texture(int32_t imageIndex) {
+		if (imageIndex < 0 || imageIndex >= static_cast<int32_t>(m_textures.size()) || m_texturesDone[imageIndex]) {
+			return;
+		}
+		m_texturesDone[imageIndex] = true;
+		const TileResourceCache::ImageAssetPtr& asset = m_data.imageAssets[imageIndex];
+		if (asset == nullptr) {
+			return;
+		}
+		const std::string key = "tex:" + hex(reinterpret_cast<uintptr_t>(asset.get()));
+		Ref<ImageTexture> texture = m_cache.acquire(key);
+		if (texture.is_null()) {
+			// The worker skips images that had a texture then; if it has been dropped
+			// since, convert here.
+			Ref<Image> image = m_data.images[imageIndex].is_valid() ? m_data.images[imageIndex] : to_godot_image(*asset);
+			if (image.is_null()) {
+				return;
+			}
+			texture = ImageTexture::create_from_image(image);
+			m_cache.insert(key, texture, asset);
+		}
+		m_keys.push_back(key);
+		m_textures[imageIndex] = texture;
+	}
+
+	const TileBuildData& m_data;
+	TileMaterialOptions m_options;
+	TileResourceCache& m_cache;
+	std::vector<std::string>& m_keys;
+	std::vector<Ref<ImageTexture>> m_textures;
+	std::vector<bool> m_texturesDone;
+};
+
+Array surface_arrays(const TileSurfaceData& surface) {
+	Array arrays;
+	arrays.resize(Mesh::ARRAY_MAX);
+	arrays[Mesh::ARRAY_VERTEX] = surface.vertices;
+	arrays[Mesh::ARRAY_INDEX] = surface.indices;
+	if (surface.hasNormals) {
+		arrays[Mesh::ARRAY_NORMAL] = surface.normals;
+	}
+	if (surface.hasUv0) {
+		arrays[Mesh::ARRAY_TEX_UV] = surface.uv0;
+	}
+	if (surface.hasUv1) {
+		arrays[Mesh::ARRAY_TEX_UV2] = surface.uv1;
+	}
+	if (surface.hasColors) {
+		arrays[Mesh::ARRAY_COLOR] = surface.colors;
+	}
+	return arrays;
+}
+
+} // namespace
+
+std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys) {
+	std::vector<Ref<ArrayMesh>> meshes;
+	SharedResources shared(data, options, cache, acquiredKeys);
 
 	Ref<ArrayMesh> mesh;
 	for (const TileSurfaceData& surface : data.surfaces) {
@@ -662,43 +1001,74 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 			mesh.instantiate();
 			meshes.push_back(mesh);
 		}
-		Array arrays;
-		arrays.resize(Mesh::ARRAY_MAX);
-		arrays[Mesh::ARRAY_VERTEX] = surface.vertices;
-		arrays[Mesh::ARRAY_INDEX] = surface.indices;
-		if (surface.hasNormals) {
-			arrays[Mesh::ARRAY_NORMAL] = surface.normals;
-		}
-		if (surface.hasUv0) {
-			arrays[Mesh::ARRAY_TEX_UV] = surface.uv0;
-		}
-		if (surface.hasUv1) {
-			arrays[Mesh::ARRAY_TEX_UV2] = surface.uv1;
-		}
-		if (surface.hasColors) {
-			arrays[Mesh::ARRAY_COLOR] = surface.colors;
-		}
-		mesh->add_surface_from_arrays(surface.primitiveType, arrays);
-
-		const int64_t key = static_cast<int64_t>(surface.materialIndex) * 4 + (surface.hasColors ? 2 : 0) + (surface.hasNormals ? 1 : 0);
-		auto it = materials.find(key);
-		if (it == materials.end()) {
-			TileMaterialData materialData = surface.materialIndex >= 0 && surface.materialIndex < static_cast<int32_t>(data.materials.size())
-					? data.materials[surface.materialIndex]
-					: defaultMaterial;
-			if (ignoreUnlit) {
-				materialData.unlit = false;
-			}
-			Ref<StandardMaterial3D> material = create_material(materialData, surface.hasColors, textures);
-			// Lit geometry without normals cannot be shaded
-			if (!surface.hasNormals && surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES) {
-				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
-			}
-			it = materials.emplace(key, material).first;
-		}
-		mesh->surface_set_material(mesh->get_surface_count() - 1, it->second);
+		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
+		mesh->surface_set_material(mesh->get_surface_count() - 1,
+				shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType));
 	}
 	return meshes;
+}
+
+std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys) {
+	std::vector<Ref<MultiMesh>> result;
+	if (data.cells.empty()) {
+		return result;
+	}
+	SharedResources shared(data, options, cache, acquiredKeys);
+
+	// Prototype meshes, shared across tiles. Their materials are acquired on a hit
+	// too, so the cached mesh never refers to a texture whose entry was dropped.
+	std::vector<Ref<ArrayMesh>> prototypeMeshes(data.prototypes.size());
+	for (size_t p = 0; p < data.prototypes.size(); ++p) {
+		const PrototypeData& prototype = data.prototypes[p];
+		std::vector<Ref<Material>> materials;
+		std::string key = "proto:" + prototype.key;
+		for (const TileSurfaceData& surface : prototype.surfaces) {
+			if (surface.vertices.is_empty() || surface.indices.is_empty()) {
+				continue;
+			}
+			Ref<Material> material = shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType);
+			materials.push_back(material);
+			key += "|" + hex(static_cast<uint64_t>(material->get_instance_id()));
+		}
+		if (materials.empty()) {
+			continue;
+		}
+		Ref<ArrayMesh> mesh = cache.acquire(key);
+		if (mesh.is_null()) {
+			mesh.instantiate();
+			size_t m = 0;
+			for (const TileSurfaceData& surface : prototype.surfaces) {
+				if (surface.vertices.is_empty() || surface.indices.is_empty()) {
+					continue;
+				}
+				mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
+				mesh->surface_set_material(mesh->get_surface_count() - 1, materials[m++]);
+				if (mesh->get_surface_count() >= MAX_SURFACES_PER_MESH) {
+					break;
+				}
+			}
+			cache.insert(key, mesh);
+		}
+		acquiredKeys.push_back(key);
+		prototypeMeshes[p] = mesh;
+	}
+
+	for (const InstanceCell& cell : data.cells) {
+		if (cell.instanceCount <= 0 || cell.prototype < 0 || prototypeMeshes[cell.prototype].is_null()) {
+			continue;
+		}
+		Ref<MultiMesh> multimesh;
+		multimesh.instantiate();
+		multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
+		multimesh->set_use_colors(false);
+		multimesh->set_use_custom_data(false);
+		multimesh->set_instance_count(cell.instanceCount);
+		multimesh->set_buffer(cell.transforms);
+		multimesh->set_custom_aabb(cell.aabb);
+		multimesh->set_mesh(prototypeMeshes[cell.prototype]);
+		result.push_back(multimesh);
+	}
+	return result;
 }
 
 Vector<Vector3> CesiumGDModelLoader::generate_normals(const Vector<Vector3>& vertices, const Vector<int32_t>& indices) {

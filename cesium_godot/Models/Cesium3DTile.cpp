@@ -8,6 +8,8 @@
 #include "godot_cpp/classes/concave_polygon_shape3d.hpp"
 #include "godot_cpp/classes/mesh.hpp"
 #include "godot_cpp/classes/static_body3d.hpp"
+#include "godot_cpp/classes/multi_mesh_instance3d.hpp"
+#include "godot_cpp/variant/node_path.hpp"
 #include "godot_cpp/core/error_macros.hpp"
 #include "godot_cpp/variant/packed_vector3_array.hpp"
 #include "godot_cpp/variant/vector3.hpp"
@@ -25,7 +27,9 @@ void Cesium3DTile::_ready() {
 void Cesium3DTile::generate_tile_collision() {
 	// Get our static body and add it as a child of the mesh
 	StaticBody3D* staticBody = Object::cast_to<StaticBody3D>(this->create_collision_node_custom_trimesh());
-	ERR_FAIL_NULL_MSG(staticBody, "Unable to generate tile collision, failed to create the tile's shape");
+	if (staticBody == nullptr) {
+		return; // nothing to collide with (no mesh, or no triangles)
+	}
 	staticBody->set_name(String(this->get_name()) + "_col");
 
 	this->add_child(staticBody, true);
@@ -59,6 +63,10 @@ void Cesium3DTile::add_metadata(const CesiumGltf::Model* model, const CesiumGltf
 }
 
 Ref<ConcavePolygonShape3D> Cesium3DTile::create_trimesh_shape_inverse_winding()  {
+	// Tiles with only instanced content have no mesh
+	if (this->get_mesh().is_null()) {
+		return Ref<ConcavePolygonShape3D>();
+	}
 	const auto& faces = this->get_mesh()->get_faces();
 	if (faces.size() == 0) {
 		return Ref<ConcavePolygonShape3D>();
@@ -105,9 +113,39 @@ const Dictionary& Cesium3DTile::get_structural_metadata() const {
 	return this->m_metadata.get_table(0);
 }
 
+CollisionShape3D* Cesium3DTile::get_collision_shape() const {
+	for (int32_t i = 0; i < this->get_child_count(); ++i) {
+		StaticBody3D* body = Object::cast_to<StaticBody3D>(this->get_child(i));
+		if (body == nullptr) {
+			continue;
+		}
+		for (int32_t j = 0; j < body->get_child_count(); ++j) {
+			if (CollisionShape3D* shape = Object::cast_to<CollisionShape3D>(body->get_child(j))) {
+				return shape;
+			}
+		}
+	}
+	return nullptr;
+}
+
+TypedArray<MultiMeshInstance3D> Cesium3DTile::get_instanced_batches() const {
+	TypedArray<MultiMeshInstance3D> result;
+	Node* batches = this->get_node_or_null(NodePath(INSTANCED_BATCHES_NODE_NAME));
+	if (batches == nullptr) {
+		return result;
+	}
+	for (int32_t i = 0; i < batches->get_child_count(); ++i) {
+		if (MultiMeshInstance3D* batch = Object::cast_to<MultiMeshInstance3D>(batches->get_child(i))) {
+			result.push_back(batch);
+		}
+	}
+	return result;
+}
+
 void Cesium3DTile::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_metadata_table", "index"), &Cesium3DTile::get_metadata_table);
     ClassDB::bind_method(D_METHOD("get_table_count"), &Cesium3DTile::get_table_count);
     ClassDB::bind_method(D_METHOD("generate_tile_collision"), &Cesium3DTile::generate_tile_collision);
 	ClassDB::bind_method(D_METHOD("get_structural_metadata"), &Cesium3DTile::get_structural_metadata);
+	ClassDB::bind_method(D_METHOD("get_instanced_batches"), &Cesium3DTile::get_instanced_batches);
 }

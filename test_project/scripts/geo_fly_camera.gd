@@ -86,6 +86,7 @@ func _make_hud() -> void:
 	_hud.add_theme_color_override("font_outline_color", Color.BLACK)
 	_hud.add_theme_constant_override("outline_size", 4)
 	layer.add_child(_hud)
+	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), true)
 
 
 func _update_hud() -> void:
@@ -111,6 +112,20 @@ func _update_hud() -> void:
 			lights.sun_azimuth_elevation.x, lights.sun_azimuth_elevation.y,
 			lights.moon_azimuth_elevation.x, lights.moon_azimuth_elevation.y,
 			100.0 * float(lights.moon_phase.get("illuminated_fraction", 0.0))]
+	# Performance: where the frame goes (see performance.md)
+	var vp := get_viewport().get_viewport_rid()
+	text += "\nframe %.1f ms  gpu %.1f ms  cpu render %.1f ms  draws %d  objects %d" % [
+		1000.0 / maxf(Engine.get_frames_per_second(), 1.0),
+		RenderingServer.viewport_get_measured_render_time_gpu(vp),
+		RenderingServer.viewport_get_measured_render_time_cpu(vp) + RenderingServer.get_frame_setup_time_cpu(),
+		Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)]
+	for tileset in tilesets:
+		if tileset != null:
+			var st: Dictionary = tileset.get_frame_stats()
+			text += "\ntileset: view %.1f  load %.1f  nodes %.1f  origin %.1f ms  created %d  queue %d" % [
+				st.view_ms, st.load_ms, st.nodes_ms, st.origin_ms, st.tiles_created, st.load_queue]
+			break
 	var atmosphere := get_tree().get_first_node_in_group(&"atmosphere") as Atmosphere
 	if atmosphere != null and atmosphere.is_active():
 		# EV100 of the scene: log2(E / 2.5) for an incident-light meter

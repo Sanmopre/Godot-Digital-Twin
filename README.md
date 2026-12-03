@@ -112,6 +112,10 @@ Add a `CesiumGeoreference` with a `Cesium3DTileset` child, and point the tileset
 
 Relative URIs inside the tileset are resolved against the `tileset.json` location. See [`test_project/`](test_project/README.md) for a working example.
 
+Instanced content (`EXT_mesh_gpu_instancing`, e.g. trees) is drawn with one shared mesh per model and a `MultiMeshInstance3D` per square cell of each tile. `instancing_mode` switches back to baking every instance into the tile mesh (`Flatten`), and `instancing_cell_size` sets the cell size (0 = one cell per model and tile). To restyle instanced content from a `set_for_each_tile_func` callback, use `tile.get_instanced_batches()`: a `material_override` on the tile does not reach it.
+
+Surfaces whose glTF material has `extras.water = true` (the water layer) take the tileset's **`water_material`** instead of the glTF material. The addon ships `addons/cesium_godot/water/realistic_water_material.tres`: smallcableboi's [realistic water shader](https://godotshaders.com/shader/realistic-water-with-traced-and-simple-reflection-and-refraction-v2/) (CC0), with screen-space reflection and refraction, adapted to the tile UVs (metres east/north) and to the river flow in `UV2`. The tiles have no depth under the water, so the colour comes from `water_colour` / `water_colour_mix` rather than from depth, and the shore foam (`edge_effect`) is off.
+
 ## Sky, sun, moon and stars (atmosphere)
 
 The addon includes a physically based atmosphere in `addons/cesium_godot/atmosphere/`:

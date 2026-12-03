@@ -29,8 +29,14 @@ class MeshInstance3D;
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
+#include <godot_cpp/classes/multi_mesh.hpp>
+#include <godot_cpp/variant/aabb.hpp>
+#include <godot_cpp/variant/packed_float32_array.hpp>
 #include <memory>
+#include <string>
 #include <vector>
+
+class TileResourceCache;
 
 /// One Godot surface: every glTF primitive (and GPU instance) that shares a
 /// material and vertex layout, baked into tile-local coordinates.
@@ -62,6 +68,37 @@ struct TileMaterialData {
 	int32_t alphaMode = 0; // 0 opaque, 1 mask, 2 blend
 	float alphaCutoff = 0.5f;
 	bool doubleSided = false;
+	bool water = false; // glTF material extras.water == true
+};
+
+/// How tile materials are turned into Godot materials (main thread).
+struct TileMaterialOptions {
+	/// Shade materials marked KHR_materials_unlit (e.g. photo-textured terrain) so a day/night cycle can light them.
+	bool ignoreUnlit = false;
+	/// Replaces every surface whose glTF material has extras.water == true (null = keep the glTF material).
+	Ref<Material> waterMaterial;
+};
+
+/// Geometry of one glTF mesh drawn with EXT_mesh_gpu_instancing, in the mesh's
+/// own frame (no instance, node or tile transform applied).
+struct PrototypeData {
+	/// Identity across tiles: the mesh's extras.prototype (+ prototype_version) when
+	/// the tileset writes one, otherwise a hash of the baked geometry. The main thread
+	/// adds the material identities to it.
+	std::string key;
+	std::vector<TileSurfaceData> surfaces; // materialIndex refers to TileBuildData::materials
+	AABB aabb; // local bounds
+};
+
+/// The instances of one prototype that fall in one square cell of the tile. One
+/// MultiMeshInstance3D each, so culling works per cell rather than per tile.
+struct InstanceCell {
+	int32_t prototype = -1; // index into TileBuildData::prototypes
+	int32_t instanceCount = 0;
+	/// 12 floats per instance, MultiMesh TRANSFORM_3D layout (3x4 row-major),
+	/// relative to the tile anchor in ECEF axes.
+	PackedFloat32Array transforms;
+	AABB aabb; // bounds of every instance, anchor-relative
 };
 
 /// Everything needed to create a tile on the main thread. Built on a worker
@@ -71,7 +108,26 @@ struct TileBuildData {
 	glm::dvec3 anchorEcef{ 0.0 };
 	std::vector<TileSurfaceData> surfaces;
 	std::vector<TileMaterialData> materials; // indexed like the glTF materials
-	std::vector<Ref<Image>> images; // indexed like the glTF images (null if unused)
+	/// Indexed like the glTF images (null if unused). Also null when the image
+	/// already had a shared texture when the tile was built.
+	std::vector<Ref<Image>> images;
+	/// The decoded source of each used image (indexed like images). Images shared by
+	/// several tiles (external files) are the same asset, so this is the texture's
+	/// identity in the cache.
+	std::vector<CesiumUtility::IntrusivePointer<CesiumGltf::ImageAsset>> imageAssets;
+	std::vector<PrototypeData> prototypes;
+	std::vector<InstanceCell> cells;
+};
+
+struct TileBuildOptions {
+	/// Draw EXT_mesh_gpu_instancing with MultiMesh (false: bake every instance into
+	/// the tile mesh, as before).
+	bool instancing = true;
+	/// Size of the square cells instances are grouped into (m); <= 0 = one cell per
+	/// prototype and tile.
+	double cellSize = 96.0;
+	/// Lets the worker skip converting images that already have a texture.
+	const TileResourceCache* cache = nullptr;
 };
 
 class CesiumGDModelLoader {
@@ -79,12 +135,17 @@ public:
 	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
-	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform);
+	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options = {});
 
 	/// Main thread: creates the GPU resources. Godot meshes hold at most 256
-	/// surfaces, so big tiles produce several meshes.
-	/// @param ignoreUnlit Shade materials marked KHR_materials_unlit (e.g. photo-textured terrain) so a day/night cycle can light them.
-	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, bool ignoreUnlit = false);
+	/// surfaces, so big tiles produce several meshes. Textures and materials come
+	/// from (and are added to) the cache; every cache key used is appended to
+	/// acquiredKeys, and must be released when the tile is freed.
+	static std::vector<Ref<ArrayMesh>> create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys);
+
+	/// Main thread: one MultiMesh per instance cell, sharing the prototype meshes
+	/// (cached across tiles like the textures and materials).
+	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys);
 
 	static glm::dmat4 apply_rtc_center(const CesiumGltf::Model& gltf, const glm::dmat4x4& rootTransform);
 

@@ -7,12 +7,15 @@
 #include "godot_cpp/core/property_info.hpp"
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/mesh_instance3d.hpp>
+#include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/variant/callable.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 using namespace godot;
 #endif
 
 #include "Cesium3DTilesSelection/Tileset.h"
+#include <atomic>
 
 
 namespace Cesium3DTilesSelection {
@@ -99,11 +102,37 @@ public:
 
 	bool get_show_hierarchy() const;
 
+	enum InstancingMode {
+		INSTANCING_MULTIMESH = 0, // one shared mesh per model, MultiMesh per cell
+		INSTANCING_FLATTEN = 1, // bake every instance into the tile mesh
+	};
+
+	/// Read on worker threads too; applies to tiles loaded after the change.
+	void set_instancing_mode(int32_t mode);
+	int32_t get_instancing_mode() const;
+
+	void set_instancing_cell_size(double size);
+	double get_instancing_cell_size() const;
+
+	/// Material for surfaces whose glTF material has extras.water == true. Applies to
+	/// tiles loaded after the change.
+	void set_water_material(const Ref<Material>& material);
+	Ref<Material> get_water_material() const;
+
 	void set_show_hierarchy(bool show);
 
 #pragma endregion
 
 	void update_tileset(const Transform3D& cameraTransform);
+
+	/// Timings (ms) and counts of the last update_tileset call, for profiling:
+	/// view_ms (traversal), load_ms (loadTiles: main-thread tile creation and unloading),
+	/// nodes_ms (showing/hiding tile nodes), origin_ms (last origin shift),
+	/// tiles_rendered, tiles_created (tiles prepared on the main thread), load_queue.
+	Dictionary get_frame_stats() const;
+
+	/// Called by GodotPrepareRenderResources (main thread) per created tile.
+	void count_tile_created(double milliseconds);
 
 	void set_debug_boundig_volumes_func(const Callable& onTileDrawn);
 	
@@ -154,6 +183,12 @@ private:
 
 	bool m_ignoreKhrMaterialsUnlit = false;
 
+	std::atomic<int32_t> m_instancingMode{ INSTANCING_MULTIMESH };
+
+	std::atomic<double> m_instancingCellSize{ 0.0 };
+
+	Ref<Material> m_waterMaterial;
+
 	String m_url{};
 
 
@@ -163,6 +198,19 @@ private:
 
 	// Last reported traversal stats: rendered, visited, culled
 	uint32_t m_lastStats[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+
+	struct FrameStats {
+		double viewMs = 0.0;
+		double loadMs = 0.0;
+		double nodesMs = 0.0;
+		double originMs = 0.0;
+		double createMs = 0.0;
+		int64_t tilesRendered = 0;
+		int64_t tilesCreated = 0;
+		int64_t loadQueue = 0;
+	};
+	FrameStats m_frameStats;
+	FrameStats m_pendingStats; // tiles created during the current loadTiles
 
 
 	CesiumGeoreference* m_georeference = nullptr;

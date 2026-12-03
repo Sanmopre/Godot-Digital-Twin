@@ -16,6 +16,7 @@
 #include "godot_cpp/variant/dictionary.hpp"
 #include "godot_cpp/variant/quaternion.hpp"
 #include "godot_cpp/variant/transform3d.hpp"
+#include <chrono>
 #include <cstdint>
 #include <type_traits>
 #define SPDLOG_COMPILED_LIB
@@ -68,6 +69,12 @@ using namespace godot;
 
 
 static int32_t tileCount = 0;
+
+namespace {
+double ms_since(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+}
 
 constexpr real_t LOADING_LIMIT_SECONDS = 5.0;
 constexpr const char* URL_P_NAME = "url";
@@ -350,6 +357,36 @@ bool Cesium3DTileset::get_create_physics_meshes() const
 	return this->m_createPhysicsMeshes;
 }
 
+void Cesium3DTileset::set_instancing_mode(int32_t mode)
+{
+	this->m_instancingMode = mode == INSTANCING_FLATTEN ? INSTANCING_FLATTEN : INSTANCING_MULTIMESH;
+}
+
+int32_t Cesium3DTileset::get_instancing_mode() const
+{
+	return this->m_instancingMode;
+}
+
+void Cesium3DTileset::set_instancing_cell_size(double size)
+{
+	this->m_instancingCellSize = size;
+}
+
+double Cesium3DTileset::get_instancing_cell_size() const
+{
+	return this->m_instancingCellSize;
+}
+
+void Cesium3DTileset::set_water_material(const Ref<Material>& material)
+{
+	this->m_waterMaterial = material;
+}
+
+Ref<Material> Cesium3DTileset::get_water_material() const
+{
+	return this->m_waterMaterial;
+}
+
 void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
 {
 	
@@ -401,8 +438,18 @@ void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
 		verticalFOV
 	);
 
+	auto start = std::chrono::steady_clock::now();
 	const Cesium3DTilesSelection::ViewUpdateResult& updateResult = this->m_activeTileset->updateViewGroup(this->m_activeTileset->getDefaultViewGroup(), { currentViewState });
+	this->m_frameStats.viewMs = ms_since(start);
+	start = std::chrono::steady_clock::now();
+	this->m_pendingStats = FrameStats();
 	this->m_activeTileset->loadTiles();
+	this->m_frameStats.loadMs = ms_since(start);
+	this->m_frameStats.tilesCreated = this->m_pendingStats.tilesCreated;
+	this->m_frameStats.createMs = this->m_pendingStats.createMs;
+	this->m_frameStats.tilesRendered = static_cast<int64_t>(updateResult.tilesToRenderThisFrame.size());
+	this->m_frameStats.loadQueue = static_cast<int64_t>(updateResult.workerThreadTileLoadQueueLength + updateResult.mainThreadTileLoadQueueLength);
+	start = std::chrono::steady_clock::now();
 
 	// With --verbose, report what the traversal did whenever it changes. Explains
 	// "tiles 0 / 0" (e.g. camera too far away for anything to be selected).
@@ -423,6 +470,26 @@ void Cesium3DTileset::update_tileset(const Transform3D& cameraTransform)
 	for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesFadingOut) {
 		despawn_tile(*tile);
 	}
+	this->m_frameStats.nodesMs = ms_since(start);
+}
+
+Dictionary Cesium3DTileset::get_frame_stats() const {
+	Dictionary stats;
+	stats["view_ms"] = this->m_frameStats.viewMs;
+	stats["load_ms"] = this->m_frameStats.loadMs;
+	stats["create_ms"] = this->m_frameStats.createMs;
+	stats["nodes_ms"] = this->m_frameStats.nodesMs;
+	stats["origin_ms"] = this->m_frameStats.originMs;
+	stats["tiles_rendered"] = this->m_frameStats.tilesRendered;
+	stats["tiles_created"] = this->m_frameStats.tilesCreated;
+	stats["load_queue"] = this->m_frameStats.loadQueue;
+	stats["tile_nodes"] = this->get_child_count();
+	return stats;
+}
+
+void Cesium3DTileset::count_tile_created(double milliseconds) {
+	this->m_pendingStats.tilesCreated++;
+	this->m_pendingStats.createMs += milliseconds;
 }
 
 void Cesium3DTileset::set_debug_boundig_volumes_func(const Callable& onTileDrawn) {
@@ -459,6 +526,7 @@ bool Cesium3DTileset::is_georeferenced(CesiumGeoreference** outRef) const
 
 
 void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
+	const auto start = std::chrono::steady_clock::now();
 	// Get all tiles
 	int32_t childCount = this->get_child_count();
 	for(int32_t i = 0; i < childCount; i++) {
@@ -469,6 +537,7 @@ void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
 		}
 		currMesh->apply_position_on_globe(ecefOrigin);
 	}
+	this->m_frameStats.originMs = ms_since(start);
 }
 
 void Cesium3DTileset::set_for_each_tile_func(const Callable& onTileFunc) {
@@ -538,11 +607,8 @@ void Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& ti
 	Cesium3DTile* foundNode = GodotPrepareRenderResources::get_tile_node(renderContent->getRenderResources());
 	if (foundNode == nullptr) return;
 	
-	if (this->m_createPhysicsMeshes) {
-		Node* collisionNode = foundNode->get_child_count() < 1 ? nullptr : foundNode->get_child(0);
-		if (collisionNode == nullptr) return;
-		CollisionShape3D* shape = collisionNode->get_child_count() < 1 ? nullptr : Object::cast_to<CollisionShape3D>(collisionNode->get_child(0));
-		if (shape == nullptr) return;
+	// Tiles without collision (no triangles, or only instanced content) are still shown
+	if (CollisionShape3D* shape = foundNode->get_collision_shape()) {
 		shape->set_disabled(false);
 	}
 
@@ -564,7 +630,9 @@ void Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& ti
 		this->m_forEachTileFunction.callv(callback_args);
 	}
 	
-	foundNode->show();
+	if (!foundNode->is_visible()) {
+		foundNode->show();
+	}
 }
 
 void Cesium3DTileset::despawn_tile(const Cesium3DTilesSelection::Tile& tile)
@@ -577,16 +645,12 @@ void Cesium3DTileset::despawn_tile(const Cesium3DTilesSelection::Tile& tile)
 	Cesium3DTile* foundNode = GodotPrepareRenderResources::get_tile_node(renderContent->getRenderResources());
 	if (foundNode == nullptr) return;
 	if (!foundNode->is_inside_tree()) return;
-	foundNode->hide();
-	// Deactivate the collisions
-	if (this->m_createPhysicsMeshes) {
-		int32_t childCount = foundNode->get_child_count();
-		Node* collisionNode = childCount < 1 ? nullptr : foundNode->get_child(0);
-		if (collisionNode == nullptr) return;
-		CollisionShape3D* shape = collisionNode->get_child_count() < 1 ? nullptr : Object::cast_to<CollisionShape3D>(collisionNode->get_child(0));
-		if (shape == nullptr) return;
-		shape->set_disabled(true);
-	}
+	// Detach instead of hiding: tiles cesium-native keeps cached would otherwise still be
+	// re-placed on every origin shift, take part in culling, and receive the georeference's
+	// transform changes (with every instanced batch under them). Leaving the tree also takes
+	// the collision out of the physics space. render_tile_as_node re-adds the tile, placed
+	// for the current origin.
+	this->remove_child(foundNode);
 }
 
 void Cesium3DTileset::despawn_tile_deferred(const Cesium3DTilesSelection::Tile& tile)
@@ -680,6 +744,18 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("get_ignore_khr_materials_unlit"), &Cesium3DTileset::get_ignore_khr_materials_unlit);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "ignore_khr_materials_unlit", PROPERTY_HINT_NONE, "Light materials marked unlit (photo-textured terrain, photogrammetry) so they follow the sun and a day/night cycle. Combine with generate_missing_normals_smooth."), "set_ignore_khr_materials_unlit", "get_ignore_khr_materials_unlit");
 
+	ClassDB::bind_method(D_METHOD("set_instancing_mode", "mode"), &Cesium3DTileset::set_instancing_mode);
+	ClassDB::bind_method(D_METHOD("get_instancing_mode"), &Cesium3DTileset::get_instancing_mode);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "instancing_mode", PROPERTY_HINT_ENUM, "MultiMesh,Flatten"), "set_instancing_mode", "get_instancing_mode");
+
+	ClassDB::bind_method(D_METHOD("set_instancing_cell_size", "size"), &Cesium3DTileset::set_instancing_cell_size);
+	ClassDB::bind_method(D_METHOD("get_instancing_cell_size"), &Cesium3DTileset::get_instancing_cell_size);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "instancing_cell_size", PROPERTY_HINT_RANGE, "0,1000,1,or_greater,suffix:m"), "set_instancing_cell_size", "get_instancing_cell_size");
+
+	ClassDB::bind_method(D_METHOD("set_water_material", "material"), &Cesium3DTileset::set_water_material);
+	ClassDB::bind_method(D_METHOD("get_water_material"), &Cesium3DTileset::get_water_material);
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "water_material", PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial,BaseMaterial3D"), "set_water_material", "get_water_material");
+
 	ClassDB::bind_method(D_METHOD("set_url", URL_P_NAME), &Cesium3DTileset::set_url);
 	
 	ClassDB::bind_method(D_METHOD("get_url"), &Cesium3DTileset::get_url);
@@ -694,6 +770,7 @@ void Cesium3DTileset::_bind_methods()
 #pragma region Public methods
 	ClassDB::bind_method(D_METHOD("is_initial_loading_finished"), &Cesium3DTileset::is_initial_loading_finished);
 	ClassDB::bind_method(D_METHOD("update_tileset", "camera_transform"), &Cesium3DTileset::update_tileset);
+	ClassDB::bind_method(D_METHOD("get_frame_stats"), &Cesium3DTileset::get_frame_stats);
 	ClassDB::bind_method(D_METHOD("set_debug_bounding_volumes_func", "onTileDrawn"), &Cesium3DTileset::set_debug_boundig_volumes_func);
 	ClassDB::bind_method(D_METHOD("free_tile"), &Cesium3DTileset::free_tile);
 	ClassDB::bind_method(D_METHOD("set_for_each_tile_func", "onTileFunc"), &Cesium3DTileset::set_for_each_tile_func);
@@ -705,6 +782,8 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_integer_constant(get_class_static(), "BoundingType", "Region", static_cast<int32_t>(EBoundingType::Region));
 	ClassDB::bind_integer_constant(get_class_static(), "BoundingType", "RegionWithLooseFittingHeights", static_cast<int32_t>(EBoundingType::RegionWithLooseFittingHeights));
 	ClassDB::bind_integer_constant(get_class_static(), "BoundingType", "Sphere", static_cast<int32_t>(EBoundingType::Sphere));
+	ClassDB::bind_integer_constant(get_class_static(), "InstancingMode", "INSTANCING_MULTIMESH", INSTANCING_MULTIMESH);
+	ClassDB::bind_integer_constant(get_class_static(), "InstancingMode", "INSTANCING_FLATTEN", INSTANCING_FLATTEN);
 
 }
 

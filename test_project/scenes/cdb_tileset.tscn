@@ -6,6 +6,7 @@
 [ext_resource type="Script" uid="uid://b4yol28571ihw" path="res://addons/cesium_godot/atmosphere/atmosphere_parameters.gd" id="4_hhtvk"]
 [ext_resource type="Script" uid="uid://boixhp733fjix" path="res://addons/cesium_godot/clouds/volumetric_clouds.gd" id="5_doq1f"]
 [ext_resource type="Script" uid="uid://bdt0iq56vk0rv" path="res://scripts/geo_fly_camera.gd" id="6_ourjv"]
+[ext_resource type="Material" path="res://addons/cesium_godot/water/realistic_water_material.tres" id="7_water"]
 
 [sub_resource type="PhysicalSkyMaterial" id="PhysicalSkyMaterial_0vrdt"]
 
@@ -49,6 +50,7 @@ transform = Transform3D(0.06731876, 0.9977315, 0, 0.7563002, -0.05102895, 0.6522
 generate_missing_normals_smooth = true
 create_physics_meshes = false
 ignore_khr_materials_unlit = true
+water_material = ExtResource("7_water")
 url = "C:/Repos/spain_tileset_generator/tiles/manzanares/tileset.json"
 
 [node name="CelestialLights" type="Node" parent="." unique_id=560078949 node_paths=PackedStringArray("clock", "georeference", "sun_light", "moon_light", "atmosphere")]

@@ -9,6 +9,9 @@
 #if defined(CESIUM_GD_EXT)
 #include "godot_cpp/classes/mesh_instance3d.hpp"
 #include "godot_cpp/classes/concave_polygon_shape3d.hpp"
+#include "godot_cpp/classes/collision_shape3d.hpp"
+#include "godot_cpp/classes/multi_mesh_instance3d.hpp"
+#include "godot_cpp/variant/typed_array.hpp"
 using namespace godot;
 #endif
 
@@ -36,6 +39,16 @@ public:
 	int32_t get_table_count() const;
 
 	const Dictionary& get_structural_metadata() const;
+
+	/// The tile's collision shape (from generate_tile_collision), or nullptr.
+	CollisionShape3D* get_collision_shape() const;
+
+	/// The MultiMeshInstance3D nodes drawing the tile's instanced content
+	/// (EXT_mesh_gpu_instancing), e.g. to restyle trees: material_override on the
+	/// tile itself does not reach them.
+	TypedArray<MultiMeshInstance3D> get_instanced_batches() const;
+
+	static constexpr const char* INSTANCED_BATCHES_NODE_NAME = "InstancedBatches";
 	
 private:
 

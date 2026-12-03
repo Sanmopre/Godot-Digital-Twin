@@ -344,6 +344,11 @@ void CesiumGeoreference::update_ecef_with_lla(glm::dvec3 lla) {
 
 void CesiumGeoreference::move_origin(glm::dvec3 previousPosition)
 {
+	// Callers set the origin every frame; re-placing every tile for no change costs time
+	if (previousPosition == this->m_ecefPosition && this->m_frameApplied) {
+		return;
+	}
+	this->m_frameApplied = true;
 	// The local horizontal frame follows the origin: one node transform for all tiles
 	this->update_frame();
 	// Tiles keep their ECEF anchor in double precision and are re-placed relative to the origin

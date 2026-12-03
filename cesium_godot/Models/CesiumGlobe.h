@@ -139,6 +139,7 @@ private:
 	Transform3D m_initialOriginTransform{};
 	
 	glm::dvec3 m_ecefPosition{ -1292940.0, -4740030.0, 4056960.0 };
+	bool m_frameApplied = false; // move_origin has run once (later calls with the same origin are skipped)
 	
 	glm::dvec3 m_originalEcefPosition;
 

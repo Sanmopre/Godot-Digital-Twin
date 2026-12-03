@@ -3,6 +3,9 @@
 
 #include "Cesium3DTilesSelection/IPrepareRendererResources.h"
 #include "CesiumGltf/ImageAsset.h"
+#include "../Utils/TileResourceCache.h"
+#include <string>
+#include <vector>
 
 class Cesium3DTileset;
 class Cesium3DTile;
@@ -11,6 +14,8 @@ class Cesium3DTile;
 /// node freed early (e.g. with its tileset) never leaves a dangling pointer.
 struct TileRenderResources {
 	uint64_t nodeId = 0;
+	/// Shared textures, materials and prototype meshes this tile uses (released in free()).
+	std::vector<std::string> cacheKeys;
 };
 
 class GodotPrepareRenderResources final : public Cesium3DTilesSelection::IPrepareRendererResources {
@@ -95,6 +100,9 @@ public:
 
 private:
 	Cesium3DTileset* m_tileset;
+	/// Shared by every tile of the tileset; lives as long as the cesium-native
+	/// tileset (which owns this object), so free() can always release into it.
+	TileResourceCache m_cache;
 };
 
 #endif // !GODOT_PREPARE_RENDER_RESOURCES_H
