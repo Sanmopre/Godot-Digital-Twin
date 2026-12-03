@@ -52,3 +52,7 @@ godot3dtiles/**/*.import
 
 # Build logs
 *.log
+
+# Notes and plans stay local: only READMEs are tracked
+*.md
+!README.md

@@ -13,7 +13,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Physics.** Tiles get collision shapes for Godot physics and character interaction.
 
 ## Supported Platforms
-Windows and Linux (x86_64), and **macOS (Apple Silicon)**. See [`docs/BUILD_MACOS.md`](docs/BUILD_MACOS.md) for macOS build instructions.
+Windows and Linux (x86_64).
 
 ## Prerequisites
 
@@ -28,7 +28,7 @@ Windows and Linux (x86_64), and **macOS (Apple Silicon)**. See [`docs/BUILD_MACO
   ```bash
   python -m venv .venv
   .venv/Scripts/pip install scons cmake ninja pkgconf    # Windows
-  .venv/bin/pip install scons cmake ninja pkgconf        # Linux / macOS
+  .venv/bin/pip install scons cmake ninja pkgconf        # Linux
   ```
   CMake 4.2+ is required to build with Visual Studio 2026. `pkgconf` works around vcpkg trying to download `pkg-config` from MSYS2 mirrors that no longer host it.
 
@@ -252,6 +252,6 @@ After a camera jump, call `reset_history()` on the node to discard the temporal 
 
 ## Limitations
 
-- **Camera above the atmosphere (more than about 100 km):** the space view (glow along the Earth's edge) is not done yet. See `atmosphere.md`, phase F.
+- **Camera above the atmosphere (more than about 100 km):** the space view (glow along the Earth's edge) is not done yet.
 - **Transparent materials** are drawn after the haze effect, so they don't get haze.
 - No terrain shadows in the haze (light shafts) and no ocean material yet.
