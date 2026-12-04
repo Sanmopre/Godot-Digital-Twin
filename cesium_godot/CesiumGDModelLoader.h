@@ -55,6 +55,9 @@ struct TileSurfaceData {
 	PackedVector2Array uv1;
 	PackedColorArray colors;
 	PackedInt32Array indices;
+	/// Light sprites (TileBuildOptions::lightSprites): a camera-facing quad per lamp of a light material, all four
+	/// vertices at the lamp's centre, UV = the corner (0..1), UV2.x = the lamp's radius (m).
+	bool lightSprites = false;
 };
 
 /// Material parameters extracted from glTF (plain data, no GPU resources).
@@ -74,6 +77,11 @@ struct TileMaterialData {
 	/// glTF material extras.cast_shadows (default true; false for water). Flat surfaces draped on the
 	/// terrain (roads, water) gain nothing from casting shadows and cost a draw per shadow cascade.
 	bool castShadows = true;
+	/// KHR_materials_emissive_strength (1 without it): emission beyond the [0, 1] of emissiveFactor.
+	float emissiveStrength = 1.0f;
+	/// glTF material extras.light == true: a light fixture (e.g. airport lights), whose emission the tileset
+	/// also scales by its light_emission_scale.
+	bool light = false;
 };
 
 /// How tile materials are turned into Godot materials (main thread).
@@ -82,6 +90,12 @@ struct TileMaterialOptions {
 	bool ignoreUnlit = false;
 	/// Replaces every surface whose glTF material has extras.water == true (null = keep the glTF material).
 	Ref<Material> waterMaterial;
+	/// Multiplies the emission of light materials (TileMaterialData::light).
+	float lightEmissionScale = 1.0f;
+	/// Gets the instance ids of the light materials created, so the tileset can rescale them later.
+	std::vector<uint64_t>* lightMaterials = nullptr;
+	/// The light sprites' shader (CesiumGDModelLoader::create_light_sprite_shader), held by the tileset.
+	Ref<Shader> lightSpriteShader;
 };
 
 /// Geometry of one glTF mesh drawn with EXT_mesh_gpu_instancing, in the mesh's
@@ -143,10 +157,16 @@ struct TileBuildOptions {
 	bool collisionFaces = false;
 	/// Also build TileBuildData::rayData.
 	bool rayData = false;
+	/// Adds a light sprite surface per light material surface (glTF material extras.light): one quad per lamp
+	/// (connected triangles), drawn by a shader that keeps it a few pixels wide at any distance, with a glow.
+	bool lightSprites = false;
 };
 
 class CesiumGDModelLoader {
 public:
+	/// The shader of the light sprites (TileBuildOptions::lightSprites).
+	static Ref<Shader> create_light_sprite_shader();
+
 	/// Worker thread: walks the glTF scene (node hierarchy, EXT_mesh_gpu_instancing,
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.

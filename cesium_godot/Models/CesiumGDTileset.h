@@ -129,6 +129,17 @@ public:
 	/// tiles loaded after the change.
 	void set_water_material(const Ref<Material>& material);
 	Ref<Material> get_water_material() const;
+	/// Multiplies the emission of light materials (glTF material extras.light, e.g. airport lights) on top of
+	/// their KHR_materials_emissive_strength. Applies to the lights loaded already too, e.g. for a night boost.
+	void set_light_emission_scale(double scale);
+	double get_light_emission_scale() const;
+	/// Draws each lamp of a light material also as a sprite at least a few pixels wide (tiles loaded after a change).
+	void set_light_sprites(bool enabled);
+	bool get_light_sprites() const;
+	/// Instance ids of the light materials created (main thread; freed ones are dropped on rescale).
+	std::vector<uint64_t>& light_materials() { return m_lightMaterials; }
+	/// The light sprites' shader, created on first use (main thread).
+	Ref<Shader> light_sprite_shader();
 
 	void set_show_hierarchy(bool show);
 
@@ -224,6 +235,10 @@ private:
 	std::atomic<double> m_instancingCellSize{ 0.0 };
 
 	Ref<Material> m_waterMaterial;
+	double m_lightEmissionScale = 1.0;
+	bool m_lightSprites = true;
+	Ref<Shader> m_lightSpriteShader;
+	std::vector<uint64_t> m_lightMaterials;
 
 	String m_url{};
 

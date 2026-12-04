@@ -31,6 +31,9 @@
 #include "Cesium3DTilesSelection/TileContent.h"
 #include "CesiumGDTileset.h"
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/standard_material3d.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
+#include "../CesiumGDModelLoader.h"
 #include <algorithm>
 
 #if defined(CESIUM_GD_EXT)
@@ -350,6 +353,49 @@ void Cesium3DTileset::set_ignore_khr_materials_unlit(bool ignore)
 bool Cesium3DTileset::get_ignore_khr_materials_unlit() const
 {
 	return this->m_ignoreKhrMaterialsUnlit;
+}
+
+void Cesium3DTileset::set_light_emission_scale(double scale)
+{
+	this->m_lightEmissionScale = scale;
+	size_t kept = 0;
+	for (uint64_t id : this->m_lightMaterials) {
+		Material* material = Object::cast_to<Material>(ObjectDB::get_instance(ObjectID(id)));
+		if (material == nullptr) {
+			continue; // freed with its last tile
+		}
+		const double strength = material->get_meta("emissive_strength", 1.0);
+		if (StandardMaterial3D* standard = Object::cast_to<StandardMaterial3D>(material)) {
+			standard->set_emission_energy_multiplier(strength * scale);
+		} else if (ShaderMaterial* sprite = Object::cast_to<ShaderMaterial>(material)) {
+			sprite->set_shader_parameter("energy", strength * scale);
+		}
+		this->m_lightMaterials[kept++] = id;
+	}
+	this->m_lightMaterials.resize(kept);
+}
+
+double Cesium3DTileset::get_light_emission_scale() const
+{
+	return this->m_lightEmissionScale;
+}
+
+Ref<Shader> Cesium3DTileset::light_sprite_shader()
+{
+	if (this->m_lightSpriteShader.is_null()) {
+		this->m_lightSpriteShader = CesiumGDModelLoader::create_light_sprite_shader();
+	}
+	return this->m_lightSpriteShader;
+}
+
+void Cesium3DTileset::set_light_sprites(bool enabled)
+{
+	this->m_lightSprites = enabled;
+}
+
+bool Cesium3DTileset::get_light_sprites() const
+{
+	return this->m_lightSprites;
 }
 
 void Cesium3DTileset::set_build_ray_data(bool build)
@@ -933,6 +979,12 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_create_physics_meshes", "shouldGenerate"), &Cesium3DTileset::set_create_physics_meshes);
 	ClassDB::bind_method(D_METHOD("get_create_physics_meshes"), &Cesium3DTileset::get_create_physics_meshes);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "create_physics_meshes"), "set_create_physics_meshes", "get_create_physics_meshes");
+	ClassDB::bind_method(D_METHOD("set_light_emission_scale", "scale"), &Cesium3DTileset::set_light_emission_scale);
+	ClassDB::bind_method(D_METHOD("get_light_emission_scale"), &Cesium3DTileset::get_light_emission_scale);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "light_emission_scale", PROPERTY_HINT_RANGE, "0,100,0.1,or_greater"), "set_light_emission_scale", "get_light_emission_scale");
+	ClassDB::bind_method(D_METHOD("set_light_sprites", "enabled"), &Cesium3DTileset::set_light_sprites);
+	ClassDB::bind_method(D_METHOD("get_light_sprites"), &Cesium3DTileset::get_light_sprites);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "light_sprites"), "set_light_sprites", "get_light_sprites");
 	ClassDB::bind_method(D_METHOD("set_build_ray_data", "build"), &Cesium3DTileset::set_build_ray_data);
 	ClassDB::bind_method(D_METHOD("get_build_ray_data"), &Cesium3DTileset::get_build_ray_data);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "build_ray_data"), "set_build_ray_data", "get_build_ray_data");

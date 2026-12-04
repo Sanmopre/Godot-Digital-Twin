@@ -37,6 +37,7 @@ using namespace godot;
 #include "CesiumGltf/ExtensionCesiumRTC.h"
 #include "CesiumGltf/ExtensionKhrTextureTransform.h"
 #include <CesiumGltf/ExtensionKhrMaterialsUnlit.h>
+#include <CesiumUtility/JsonValue.h>
 #include "CesiumGeometry/Transforms.h"
 #include <CesiumGltf/AccessorUtility.h>
 #include <CesiumGltf/AccessorView.h>
@@ -346,6 +347,12 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 		result.emissiveImage = useImage(image_index_for_texture(model, material.emissiveTexture->index, nullptr));
 	}
 	result.unlit = material.hasExtension<ExtensionKhrMaterialsUnlit>();
+	// No typed class in cesium-native: read as a generic extension
+	if (const CesiumUtility::JsonValue* strength = material.getGenericExtension("KHR_materials_emissive_strength")) {
+		if (const CesiumUtility::JsonValue* value = strength->getValuePtrForKey("emissiveStrength")) {
+			result.emissiveStrength = static_cast<float>(value->getSafeNumberOrDefault<double>(1.0));
+		}
+	}
 	if (material.alphaMode == CesiumGltf::Material::AlphaMode::MASK) {
 		result.alphaMode = 1;
 	} else if (material.alphaMode == CesiumGltf::Material::AlphaMode::BLEND) {
@@ -357,6 +364,8 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.water = waterIt != material.extras.end() && waterIt->second.isBool() && waterIt->second.getBool();
 	auto shadowIt = material.extras.find("cast_shadows");
 	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
+	auto lightIt = material.extras.find("light");
+	result.light = lightIt != material.extras.end() && lightIt->second.isBool() && lightIt->second.getBool();
 	return result;
 }
 
@@ -381,6 +390,7 @@ Ref<StandardMaterial3D> create_material(const TileMaterialData& data, bool useVe
 	if (data.emissive != Color(0, 0, 0, 1) || emissiveTexture.is_valid()) {
 		material->set_feature(BaseMaterial3D::FEATURE_EMISSION, true);
 		material->set_emission(data.emissive);
+		material->set_emission_energy_multiplier(data.emissiveStrength);
 		if (emissiveTexture.is_valid()) {
 			material->set_texture(BaseMaterial3D::TEXTURE_EMISSION, emissiveTexture);
 		}
@@ -688,6 +698,101 @@ struct NodeState {
 
 } // namespace
 
+namespace {
+
+/// A light sprite surface for each light material surface: the lamps are its connected triangles, with vertices at
+/// the same position (within 1 cm) joined, since a lamp's faces have their own vertices for their normals.
+void add_light_sprites(const std::vector<TileMaterialData>& materials, std::vector<TileSurfaceData>& surfaces) {
+	const size_t count = surfaces.size();
+	for (size_t s = 0; s < count; ++s) {
+		const TileSurfaceData& surface = surfaces[s];
+		const bool light = surface.materialIndex >= 0 && surface.materialIndex < static_cast<int32_t>(materials.size()) &&
+				materials[surface.materialIndex].light;
+		if (!light || surface.lightSprites || surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES ||
+				surface.vertices.is_empty() || surface.indices.is_empty()) {
+			continue;
+		}
+		const int64_t n = surface.vertices.size();
+		const Vector3* v = surface.vertices.ptr();
+		const int32_t* idx = surface.indices.ptr();
+		std::vector<int32_t> parent(n);
+		for (int64_t i = 0; i < n; ++i) {
+			parent[i] = static_cast<int32_t>(i);
+		}
+		auto find = [&](int32_t a) {
+			while (parent[a] != a) {
+				a = parent[a] = parent[parent[a]];
+			}
+			return a;
+		};
+		auto join = [&](int32_t a, int32_t b) {
+			a = find(a);
+			b = find(b);
+			if (a != b) {
+				parent[b] = a;
+			}
+		};
+		for (int64_t i = 0; i + 2 < surface.indices.size(); i += 3) {
+			join(idx[i], idx[i + 1]);
+			join(idx[i], idx[i + 2]);
+		}
+		std::unordered_map<uint64_t, int32_t> at; // 1 cm cell -> a vertex there
+		for (int64_t i = 0; i < n; ++i) {
+			auto q = [](real_t x) { return static_cast<uint64_t>(static_cast<int64_t>(std::llround(x * 100.0)) & 0x1FFFFF); };
+			const uint64_t key = q(v[i].x) | (q(v[i].y) << 21) | (q(v[i].z) << 42);
+			auto [it, added] = at.emplace(key, static_cast<int32_t>(i));
+			if (!added) {
+				join(it->second, static_cast<int32_t>(i));
+			}
+		}
+		std::unordered_map<int32_t, AABB> lamps; // root -> bounds
+		std::vector<int32_t> order;
+		for (int64_t i = 0; i < n; ++i) {
+			const int32_t r = find(static_cast<int32_t>(i));
+			auto it = lamps.find(r);
+			if (it == lamps.end()) {
+				lamps.emplace(r, AABB(v[i], Vector3()));
+				order.push_back(r);
+			} else {
+				it->second.expand_to(v[i]);
+			}
+		}
+		TileSurfaceData sprites;
+		sprites.materialIndex = surface.materialIndex;
+		sprites.lightSprites = true;
+		sprites.hasNormals = true;
+		sprites.hasUv0 = true;
+		sprites.hasUv1 = true;
+		const int64_t lampCount = static_cast<int64_t>(order.size());
+		sprites.vertices.resize(lampCount * 4);
+		sprites.normals.resize(lampCount * 4);
+		sprites.uv0.resize(lampCount * 4);
+		sprites.uv1.resize(lampCount * 4);
+		sprites.indices.resize(lampCount * 6);
+		static const Vector2 corners[4] = { Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1) };
+		for (int64_t l = 0; l < lampCount; ++l) {
+			const AABB& box = lamps[order[l]];
+			const Vector3 centre = box.get_center();
+			const Vector3 normal = centre.length() > 0.0f ? centre.normalized() : Vector3(0, 0, 1);
+			const real_t radius = MAX(box.size.x, MAX(box.size.y, box.size.z)) * 0.5f;
+			for (int c = 0; c < 4; ++c) {
+				sprites.vertices.set(l * 4 + c, centre);
+				sprites.normals.set(l * 4 + c, normal);
+				sprites.uv0.set(l * 4 + c, corners[c]);
+				sprites.uv1.set(l * 4 + c, Vector2(radius, 0));
+			}
+			const int32_t b = static_cast<int32_t>(l * 4);
+			const int32_t quad[6] = { b, b + 1, b + 2, b, b + 2, b + 3 };
+			for (int k = 0; k < 6; ++k) {
+				sprites.indices.set(l * 6 + k, quad[k]);
+			}
+		}
+		surfaces.push_back(std::move(sprites));
+	}
+}
+
+} // namespace
+
 std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options) {
 	auto data = std::make_unique<TileBuildData>();
 
@@ -785,6 +890,10 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
 	}
 
+	if (options.lightSprites) {
+		add_light_sprites(data->materials, data->surfaces);
+	}
+
 	if (options.rayData) {
 		data->rayData = TileRayData::build(data->surfaces);
 	}
@@ -792,14 +901,14 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 	if (options.collisionFaces) {
 		int64_t count = 0;
 		for (const TileSurfaceData& surface : data->surfaces) {
-			if (surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES) {
+			if (surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES && !surface.lightSprites) {
 				count += surface.indices.is_empty() ? surface.vertices.size() / 3 * 3 : surface.indices.size() / 3 * 3;
 			}
 		}
 		data->collisionFaces.resize(count);
 		Vector3* out = data->collisionFaces.ptrw();
 		for (const TileSurfaceData& surface : data->surfaces) {
-			if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
+			if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES || surface.lightSprites) {
 				continue;
 			}
 			const Vector3* v = surface.vertices.ptr();
@@ -908,6 +1017,59 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 namespace {
 
 /// Main-thread helper: textures and materials of one tile, shared through the cache.
+/// Light sprites: a quad per lamp facing the camera, at least min_pixels wide (a lamp of a few cm is otherwise
+/// smaller than a pixel beyond a few hundred metres), a glow falling off from the centre. Drawn additively,
+/// moved toward the camera by its radius so the lamp's own fixture or the pavement do not hide it.
+const char* const LIGHT_SPRITE_SHADER = R"(shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled, shadows_disabled;
+
+uniform vec3 color : source_color = vec3(1.0);
+uniform float energy = 4.0;
+// Sprite diameter at least this many pixels
+uniform float min_pixels = 4.0;
+// A sprite grown beyond its lamp is dimmed by (lamp / sprite)^distance_dimming: 0 = as bright at any distance,
+// 2 = the same light spread over the larger sprite. In between: distant lights stay visible but do not merge into
+// glowing bands.
+uniform float distance_dimming = 0.5;
+// Sprite radius at least the lamp's radius times this
+uniform float lamp_scale = 3.0;
+// Fades out between these distances (m)
+uniform float fade_start = 6000.0;
+uniform float fade_end = 15000.0;
+
+varying float v_fade;
+
+void vertex() {
+	vec4 c = MODELVIEW_MATRIX * vec4(VERTEX, 1.0);
+	float depth = max(-c.z, 0.01);
+	// abs: the projection flips Y on some rendering backends
+	float pixel = 2.0 * depth / (abs(PROJECTION_MATRIX[1][1]) * VIEWPORT_SIZE.y);
+	float lamp = UV2.x * lamp_scale;
+	float r = max(lamp, 0.5 * min_pixels * pixel);
+	c.xyz += normalize(-c.xyz) * min(r, 0.5 * depth);
+	c.xy += (UV * 2.0 - 1.0) * r;
+	POSITION = PROJECTION_MATRIX * c;
+	v_fade = pow(lamp / r, distance_dimming) * (1.0 - smoothstep(fade_start, fade_end, depth));
+}
+
+void fragment() {
+	vec2 p = UV * 2.0 - 1.0;
+	float glow = max(exp(-5.0 * dot(p, p)) - exp(-5.0), 0.0) / (1.0 - exp(-5.0));
+	ALBEDO = color * energy * glow * v_fade;
+}
+)";
+
+} // namespace
+
+Ref<Shader> CesiumGDModelLoader::create_light_sprite_shader() {
+	Ref<Shader> shader;
+	shader.instantiate();
+	shader->set_code(LIGHT_SPRITE_SHADER);
+	return shader;
+}
+
+namespace {
+
 class SharedResources {
 public:
 	SharedResources(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& keys) :
@@ -938,6 +1100,37 @@ public:
 			if (forceUnshaded) {
 				material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
 			}
+			if (materialData.light) {
+				// The glTF strength is kept, so the tileset can rescale it (Cesium3DTileset::set_light_emission_scale)
+				material->set_meta("emissive_strength", materialData.emissiveStrength);
+				material->set_emission_energy_multiplier(materialData.emissiveStrength * m_options.lightEmissionScale);
+				if (m_options.lightMaterials != nullptr) {
+					m_options.lightMaterials->push_back(material->get_instance_id());
+				}
+			}
+			m_cache.insert(key, material);
+		}
+		m_keys.push_back(key);
+		return material;
+	}
+
+	/// The light sprites' material for a light material: its emission colour and strength.
+	Ref<Material> light_sprite_material(int32_t materialIndex) {
+		const TileMaterialData materialData = materialIndex >= 0 && materialIndex < static_cast<int32_t>(m_data.materials.size())
+				? m_data.materials[materialIndex]
+				: TileMaterialData();
+		const std::string key = "light_sprite|" + material_key(materialData, false, false);
+		Ref<ShaderMaterial> material = m_cache.acquire(key);
+		if (material.is_null()) {
+			material.instantiate();
+			material->set_shader(m_options.lightSpriteShader);
+			const Color colour = materialData.emissive != Color(0, 0, 0, 1) ? materialData.emissive : materialData.albedo;
+			material->set_shader_parameter("color", Color(colour.r, colour.g, colour.b));
+			material->set_meta("emissive_strength", materialData.emissiveStrength);
+			material->set_shader_parameter("energy", materialData.emissiveStrength * m_options.lightEmissionScale);
+			if (m_options.lightMaterials != nullptr) {
+				m_options.lightMaterials->push_back(material->get_instance_id());
+			}
 			m_cache.insert(key, material);
 		}
 		m_keys.push_back(key);
@@ -956,6 +1149,8 @@ public:
 		append(m.roughness);
 		append(m.emissive);
 		append(image_identity(m.emissiveImage));
+		append(m.emissiveStrength);
+		append(m.light);
 		append(m.unlit);
 		append(m.alphaMode);
 		append(m.alphaCutoff);
@@ -1049,8 +1244,9 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 			meshes.push_back(mesh);
 		}
 		mesh->add_surface_from_arrays(surface.primitiveType, surface_arrays(surface));
-		mesh->surface_set_material(mesh->get_surface_count() - 1,
-				shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType));
+		mesh->surface_set_material(mesh->get_surface_count() - 1, surface.lightSprites
+						? shared.light_sprite_material(surface.materialIndex)
+						: shared.material(surface.materialIndex, surface.hasColors, surface.hasNormals, surface.primitiveType));
 	}
 	return meshes;
 }

@@ -57,6 +57,7 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 		options.cache = &this->m_cache;
 		options.collisionFaces = this->m_tileset->get_create_physics_meshes();
 		options.rayData = this->m_tileset->get_build_ray_data();
+		options.lightSprites = this->m_tileset->get_light_sprites();
 		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, options);
 		loadResult = data.release();
 	}
@@ -84,6 +85,9 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	TileMaterialOptions materialOptions;
 	materialOptions.ignoreUnlit = this->m_tileset->get_ignore_khr_materials_unlit();
 	materialOptions.waterMaterial = this->m_tileset->get_water_material();
+	materialOptions.lightEmissionScale = static_cast<float>(this->m_tileset->get_light_emission_scale());
+	materialOptions.lightMaterials = &this->m_tileset->light_materials();
+	materialOptions.lightSpriteShader = this->m_tileset->light_sprite_shader();
 	auto t = std::chrono::steady_clock::now();
 	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
 	report.meshMs = ms_since(t);
