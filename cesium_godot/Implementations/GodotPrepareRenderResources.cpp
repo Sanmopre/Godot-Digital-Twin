@@ -55,6 +55,7 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 		options.instancing = this->m_tileset->get_instancing_mode() == Cesium3DTileset::INSTANCING_MULTIMESH;
 		options.cellSize = this->m_tileset->get_instancing_cell_size();
 		options.cache = &this->m_cache;
+		options.collisionFaces = this->m_tileset->get_create_physics_meshes();
 		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, options);
 		loadResult = data.release();
 	}
@@ -93,10 +94,15 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	if (!meshes.empty()) {
 		instance->set_mesh(meshes[0]);
 	}
+	const GeometryInstance3D::ShadowCastingSetting shadows = CesiumGDModelLoader::tile_mesh_casts_shadows(*data)
+			? GeometryInstance3D::SHADOW_CASTING_SETTING_ON
+			: GeometryInstance3D::SHADOW_CASTING_SETTING_OFF;
+	instance->set_cast_shadows_setting(shadows);
 	for (size_t i = 1; i < meshes.size(); ++i) {
 		// Tiles with more than 256 surfaces
 		MeshInstance3D* extra = memnew(MeshInstance3D);
 		extra->set_mesh(meshes[i]);
+		extra->set_cast_shadows_setting(shadows);
 		instance->add_child(extra);
 	}
 
@@ -108,7 +114,7 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 
 	if (this->m_tileset->get_create_physics_meshes()) {
 		// From the tile mesh only: no collision for instanced content (trees)
-		instance->generate_tile_collision();
+		instance->generate_tile_collision_from_faces(data->collisionFaces);
 	}
 
 	if (!multimeshes.empty()) {

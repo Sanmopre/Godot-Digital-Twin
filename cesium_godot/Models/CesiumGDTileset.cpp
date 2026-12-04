@@ -545,9 +545,20 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 				", load queue " + String::num_int64(updateResult.workerThreadTileLoadQueueLength + updateResult.mainThreadTileLoadQueueLength));
 	}
 
+	// Only tiles new to the render list need their node shown; with thousands of tiles selected, touching every
+	// node every frame cost several ms. A per-tile callback or debug volumes still need every tile.
+	const bool everyTile = !this->m_forEachTileFunction.is_null() || !this->m_debugVolumesFunction.is_null();
+	this->m_shownScratch.clear();
 	for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesToRenderThisFrame) {
-		this->render_tile_as_node(*tile);
+		const Cesium3DTilesSelection::Tile* key = tile.get();
+		if (!everyTile && this->m_shownTiles.count(key) != 0) {
+			this->m_shownScratch.insert(key);
+		}
+		else if (this->render_tile_as_node(*tile)) {
+			this->m_shownScratch.insert(key);
+		}
 	}
+	std::swap(this->m_shownTiles, this->m_shownScratch);
 	for (CesiumUtility::IntrusivePointer<const Cesium3DTilesSelection::Tile> tile : updateResult.tilesFadingOut) {
 		despawn_tile(*tile);
 	}
@@ -642,6 +653,7 @@ void Cesium3DTileset::load_tileset()
 		ERR_PRINT("[3D Tiles] Cesium3DTileset has no url set");
 		return;
 	}
+	this->m_shownTiles.clear(); // the old tileset's tiles are gone
 	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
 		this->create_tileset_externals(),
 		url.utf8().get_data(),
@@ -667,26 +679,26 @@ Cesium3DTilesSelection::TilesetExternals Cesium3DTileset::create_tileset_externa
 	return result;
 }
 
-void Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& tile)
+bool Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& tile)
 {
 	if (tile.getState() == Cesium3DTilesSelection::TileLoadState::Failed) {
 		std::string tileIdStr = Cesium3DTilesSelection::TileIdUtilities::createTileIdString(tile.getTileID());
 		ERR_PRINT(String("Failed to load tile ") + tileIdStr.c_str());
-		return;
+		return false;
 	}
 	
 	if (tile.getState() != Cesium3DTilesSelection::TileLoadState::Done) {
-		return;
+		return false;
 	}
 
 	const Cesium3DTilesSelection::TileContent& content = tile.getContent();
 	const Cesium3DTilesSelection::TileRenderContent* renderContent = content.getRenderContent();
 	
 	if (renderContent == nullptr) {
-		return;
+		return false;
 	}
 	Cesium3DTile* foundNode = GodotPrepareRenderResources::get_tile_node(renderContent->getRenderResources());
-	if (foundNode == nullptr) return;
+	if (foundNode == nullptr) return false;
 	
 	// Tiles without collision (no triangles, or only instanced content) are still shown
 	if (CollisionShape3D* shape = foundNode->get_collision_shape()) {
@@ -714,6 +726,7 @@ void Cesium3DTileset::render_tile_as_node(const Cesium3DTilesSelection::Tile& ti
 	if (!foundNode->is_visible()) {
 		foundNode->show();
 	}
+	return true;
 }
 
 void Cesium3DTileset::despawn_tile(const Cesium3DTilesSelection::Tile& tile)

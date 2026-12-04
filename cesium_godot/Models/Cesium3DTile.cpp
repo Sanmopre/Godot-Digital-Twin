@@ -25,21 +25,44 @@ void Cesium3DTile::_ready() {
 }
 
 void Cesium3DTile::generate_tile_collision() {
-	// Get our static body and add it as a child of the mesh
-	StaticBody3D* staticBody = Object::cast_to<StaticBody3D>(this->create_collision_node_custom_trimesh());
-	if (staticBody == nullptr) {
+	Ref<ConcavePolygonShape3D> shape = this->create_trimesh_shape_inverse_winding();
+	if (shape.is_valid()) {
+		this->generate_tile_collision_from_faces(shape->get_faces());
+	}
+}
+
+void Cesium3DTile::generate_tile_collision_from_faces(const PackedVector3Array& faces) {
+	if (faces.is_empty()) {
 		return; // nothing to collide with (no mesh, or no triangles)
 	}
-	staticBody->set_name(String(this->get_name()) + "_col");
+	this->add_collision_faces(faces);
+}
 
-	this->add_child(staticBody, true);
-	// Set all the owners
-	Node* owner = this->get_owner();
-	if (owner == nullptr) return;
-	
-	CollisionShape3D* collisionShape = Object::cast_to<CollisionShape3D>(staticBody->get_child(0));
-	staticBody->set_owner(owner);
-	collisionShape->set_owner(owner);
+void Cesium3DTile::add_collision_faces(const PackedVector3Array& faces) {
+	if (faces.is_empty()) {
+		return;
+	}
+	StaticBody3D* staticBody = nullptr;
+	for (int32_t i = 0; i < this->get_child_count() && staticBody == nullptr; ++i) {
+		staticBody = Object::cast_to<StaticBody3D>(this->get_child(i));
+	}
+	if (staticBody == nullptr) {
+		staticBody = memnew(StaticBody3D);
+		staticBody->set_name(String(this->get_name()) + "_col");
+		this->add_child(staticBody, true);
+		if (Node* owner = this->get_owner()) {
+			staticBody->set_owner(owner);
+		}
+	}
+	Ref<ConcavePolygonShape3D> shape;
+	shape.instantiate();
+	shape->set_faces(faces);
+	CollisionShape3D* shapeNode = memnew(CollisionShape3D);
+	shapeNode->set_shape(shape);
+	staticBody->add_child(shapeNode, true);
+	if (Node* owner = this->get_owner()) {
+		shapeNode->set_owner(owner);
+	}
 }
 
 void Cesium3DTile::add_metadata(const CesiumGltf::Model* model, const CesiumGltf::ExtensionModelExtStructuralMetadata* metadata) {

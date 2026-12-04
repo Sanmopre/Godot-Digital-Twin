@@ -355,6 +355,8 @@ TileMaterialData extract_material(const Model& model, const CesiumGltf::Material
 	result.doubleSided = material.doubleSided;
 	auto waterIt = material.extras.find("water");
 	result.water = waterIt != material.extras.end() && waterIt->second.isBool() && waterIt->second.getBool();
+	auto shadowIt = material.extras.find("cast_shadows");
+	result.castShadows = shadowIt != material.extras.end() && shadowIt->second.isBool() ? shadowIt->second.getBool() : !result.water;
 	return result;
 }
 
@@ -783,6 +785,38 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
 	}
 
+	// Collision triangles of the tile mesh (complete here; instanced content gets no collision)
+	if (options.collisionFaces) {
+		int64_t count = 0;
+		for (const TileSurfaceData& surface : data->surfaces) {
+			if (surface.primitiveType == Mesh::PRIMITIVE_TRIANGLES) {
+				count += surface.indices.is_empty() ? surface.vertices.size() / 3 * 3 : surface.indices.size() / 3 * 3;
+			}
+		}
+		data->collisionFaces.resize(count);
+		Vector3* out = data->collisionFaces.ptrw();
+		for (const TileSurfaceData& surface : data->surfaces) {
+			if (surface.primitiveType != Mesh::PRIMITIVE_TRIANGLES) {
+				continue;
+			}
+			const Vector3* v = surface.vertices.ptr();
+			if (surface.indices.is_empty()) {
+				for (int64_t i = 0; i + 2 < surface.vertices.size(); i += 3) {
+					*out++ = v[i + 2];
+					*out++ = v[i + 1];
+					*out++ = v[i];
+				}
+			} else {
+				const int32_t* idx = surface.indices.ptr();
+				for (int64_t i = 0; i + 2 < surface.indices.size(); i += 3) {
+					*out++ = v[idx[i + 2]];
+					*out++ = v[idx[i + 1]];
+					*out++ = v[idx[i]];
+				}
+			}
+		}
+	}
+
 	if (instancedNodes.empty()) {
 		return data;
 	}
@@ -987,6 +1021,16 @@ Array surface_arrays(const TileSurfaceData& surface) {
 }
 
 } // namespace
+
+bool CesiumGDModelLoader::tile_mesh_casts_shadows(const TileBuildData& data) {
+	for (const TileSurfaceData& surface : data.surfaces) {
+		const int32_t m = surface.materialIndex;
+		if (m < 0 || m >= static_cast<int32_t>(data.materials.size()) || data.materials[m].castShadows) {
+			return true;
+		}
+	}
+	return false;
+}
 
 std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys) {
 	std::vector<Ref<ArrayMesh>> meshes;

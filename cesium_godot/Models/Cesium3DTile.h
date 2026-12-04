@@ -31,6 +31,10 @@ public:
 	void _ready() override;
 	
 	void generate_tile_collision();
+	/// As generate_tile_collision, from triangles already in collision winding (see TileBuildData::collisionFaces).
+	void generate_tile_collision_from_faces(const PackedVector3Array& faces);
+	/// Adds one concave shape with these triangles (collision winding) to the tile's static body, creating it.
+	void add_collision_faces(const PackedVector3Array& faces);
 	
 	void add_metadata(const CesiumGltf::Model* model, const CesiumGltf::ExtensionModelExtStructuralMetadata* metadata);
 	

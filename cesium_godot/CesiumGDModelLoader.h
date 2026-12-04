@@ -69,6 +69,9 @@ struct TileMaterialData {
 	float alphaCutoff = 0.5f;
 	bool doubleSided = false;
 	bool water = false; // glTF material extras.water == true
+	/// glTF material extras.cast_shadows (default true; false for water). Flat surfaces draped on the
+	/// terrain (roads, water) gain nothing from casting shadows and cost a draw per shadow cascade.
+	bool castShadows = true;
 };
 
 /// How tile materials are turned into Godot materials (main thread).
@@ -117,6 +120,10 @@ struct TileBuildData {
 	std::vector<CesiumUtility::IntrusivePointer<CesiumGltf::ImageAsset>> imageAssets;
 	std::vector<PrototypeData> prototypes;
 	std::vector<InstanceCell> cells;
+	/// Triangles of the tile mesh for its collision shape (tile-local, reversed winding: the tiles are wound
+	/// the other way), when TileBuildOptions::collisionFaces is set. Built here so the main thread does not
+	/// read the mesh back from the RenderingServer.
+	PackedVector3Array collisionFaces;
 };
 
 struct TileBuildOptions {
@@ -128,6 +135,8 @@ struct TileBuildOptions {
 	double cellSize = 96.0;
 	/// Lets the worker skip converting images that already have a texture.
 	const TileResourceCache* cache = nullptr;
+	/// Also build TileBuildData::collisionFaces.
+	bool collisionFaces = false;
 };
 
 class CesiumGDModelLoader {
@@ -136,6 +145,9 @@ public:
 	/// RTC center, up axis) and bakes every primitive into tile-local float
 	/// vertices, in double precision. tileTransform is the 3D Tiles tile transform.
 	static std::unique_ptr<TileBuildData> build_tile_data(const CesiumGltf::Model& model, const glm::dmat4& tileTransform, const TileBuildOptions& options = {});
+
+	/// False when every surface of the tile mesh opts out of casting shadows (TileMaterialData::castShadows).
+	static bool tile_mesh_casts_shadows(const TileBuildData& data);
 
 	/// Main thread: creates the GPU resources. Godot meshes hold at most 256
 	/// surfaces, so big tiles produce several meshes. Textures and materials come

@@ -16,6 +16,7 @@ using namespace godot;
 
 #include "Cesium3DTilesSelection/Tileset.h"
 #include <atomic>
+#include <unordered_set>
 
 
 namespace Cesium3DTilesSelection {
@@ -170,7 +171,8 @@ private:
 
 	Cesium3DTilesSelection::TilesetExternals create_tileset_externals();
 
-	void render_tile_as_node(const Cesium3DTilesSelection::Tile& tile);
+	/// Shows the tile's node (adds it to the tree). Returns false if the tile has no node yet.
+	bool render_tile_as_node(const Cesium3DTilesSelection::Tile& tile);
 
 	void despawn_tile(const Cesium3DTilesSelection::Tile& tile);
 
@@ -207,6 +209,10 @@ private:
 
 	// Last reported traversal stats: rendered, visited, culled
 	uint32_t m_lastStats[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+	/// Tiles whose node was shown by the last selection. A tile that stays selected needs no work: it leaves the
+	/// render list (and so this set) before cesium-native can unload it, and is despawned through tilesFadingOut.
+	std::unordered_set<const Cesium3DTilesSelection::Tile*> m_shownTiles;
+	std::unordered_set<const Cesium3DTilesSelection::Tile*> m_shownScratch;
 
 	struct FrameStats {
 		double viewMs = 0.0;
