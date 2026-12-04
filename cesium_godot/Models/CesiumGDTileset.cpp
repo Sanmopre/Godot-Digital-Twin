@@ -30,6 +30,8 @@
 #include "Cesium3DTilesSelection/Tile.h"
 #include "Cesium3DTilesSelection/TileContent.h"
 #include "CesiumGDTileset.h"
+#include <godot_cpp/classes/engine.hpp>
+#include <algorithm>
 
 #if defined(CESIUM_GD_EXT)
 #include "godot_cpp/core/property_info.hpp"
@@ -350,6 +352,87 @@ bool Cesium3DTileset::get_ignore_khr_materials_unlit() const
 	return this->m_ignoreKhrMaterialsUnlit;
 }
 
+void Cesium3DTileset::set_build_ray_data(bool build)
+{
+	this->m_buildRayData = build;
+}
+
+bool Cesium3DTileset::get_build_ray_data() const
+{
+	return this->m_buildRayData;
+}
+
+void Cesium3DTileset::update_ray_targets()
+{
+	const uint64_t frame = Engine::get_singleton()->get_process_frames();
+	if (!this->m_rayTargetsDirty && frame == this->m_rayTargetsFrame) {
+		return;
+	}
+	this->m_rayTargetsDirty = false;
+	this->m_rayTargetsFrame = frame;
+	this->m_rayTargets.clear();
+	for (int32_t i = 0; i < this->get_child_count(); ++i) {
+		// Tiles out of view are detached (despawn_tile): the children are the tiles shown now
+		Cesium3DTile* tile = Object::cast_to<Cesium3DTile>(this->get_child(i));
+		if (tile == nullptr || !tile->is_visible_in_tree() || !tile->get_ray_data()) {
+			continue;
+		}
+		RayTarget target;
+		target.tile = tile;
+		target.id = tile->get_instance_id();
+		target.data = tile->get_ray_data();
+		const Transform3D local = tile->get_transform();
+		target.translationOnly = local.basis == Basis();
+		target.toLocal = target.translationOnly ? Transform3D(Basis(), -local.origin) : local.affine_inverse();
+		this->m_rayTargets.push_back(std::move(target));
+	}
+}
+
+Dictionary Cesium3DTileset::raycast(const Vector3& from, const Vector3& to, const Array& exclude)
+{
+	this->update_ray_targets();
+	std::vector<uint64_t> excluded;
+	for (int64_t i = 0; i < exclude.size(); ++i) {
+		if (Object* o = exclude[i]) {
+			excluded.push_back(o->get_instance_id());
+		}
+	}
+	// Into the tileset's space once (tiles are usually only translated in it)
+	const Transform3D toTileset = this->get_global_transform().affine_inverse();
+	const Vector3 fromTs = toTileset.xform(from);
+	const Vector3 dirTs = toTileset.xform(to) - fromTs;
+	const RayTarget* bestTarget = nullptr;
+	TileRayHit best;
+	best.t = 1.0f;
+	for (const RayTarget& target : this->m_rayTargets) {
+		if (!excluded.empty() && std::find(excluded.begin(), excluded.end(), target.id) != excluded.end()) {
+			continue;
+		}
+		const Vector3 origin = target.toLocal.xform(fromTs);
+		const Vector3 direction = target.translationOnly ? dirTs : target.toLocal.basis.xform(dirTs);
+		TileRayHit hit;
+		// t is the same fraction of the segment in every space (affine maps)
+		if (target.data->intersect(origin, direction, best.t, hit)) {
+			best = hit;
+			bestTarget = &target;
+		}
+	}
+	Dictionary result;
+	if (bestTarget == nullptr) {
+		return result;
+	}
+	Cesium3DTile* tile = bestTarget->tile;
+	const Basis normalBasis = tile->get_global_transform().basis.inverse().transposed();
+	int32_t localSurface = -1;
+	MeshInstance3D* node = tile->surface_node(best.surface, localSurface);
+	result["position"] = from + (to - from) * best.t;
+	result["normal"] = normalBasis.xform(best.normal).normalized();
+	result["node"] = node;
+	result["surface"] = localSurface;
+	result["tile"] = tile;
+	return result;
+}
+
 void Cesium3DTileset::set_create_physics_meshes(bool shouldCreate)
 {
 	this->m_createPhysicsMeshes = shouldCreate;
@@ -528,6 +611,10 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 	this->m_frameStats.loadMs = ms_since(start);
 	this->m_frameStats.tilesCreated = this->m_pendingStats.tilesCreated;
 	this->m_frameStats.createMs = this->m_pendingStats.createMs;
+	this->m_frameStats.meshMs = this->m_pendingStats.meshMs;
+	this->m_frameStats.multimeshMs = this->m_pendingStats.multimeshMs;
+	this->m_frameStats.collisionMs = this->m_pendingStats.collisionMs;
+	this->m_frameStats.maxTileMs = this->m_pendingStats.maxTileMs;
 	this->m_frameStats.tilesRendered = static_cast<int64_t>(updateResult.tilesToRenderThisFrame.size());
 	this->m_frameStats.loadQueue = static_cast<int64_t>(updateResult.workerThreadTileLoadQueueLength + updateResult.mainThreadTileLoadQueueLength);
 	start = std::chrono::steady_clock::now();
@@ -563,6 +650,7 @@ void Cesium3DTileset::select_tiles(const std::vector<Cesium3DTilesSelection::Vie
 		despawn_tile(*tile);
 	}
 	this->m_frameStats.nodesMs = ms_since(start);
+	this->m_rayTargetsDirty = true;
 }
 
 Dictionary Cesium3DTileset::get_frame_stats() const {
@@ -570,6 +658,10 @@ Dictionary Cesium3DTileset::get_frame_stats() const {
 	stats["view_ms"] = this->m_frameStats.viewMs;
 	stats["load_ms"] = this->m_frameStats.loadMs;
 	stats["create_ms"] = this->m_frameStats.createMs;
+	stats["create_mesh_ms"] = this->m_frameStats.meshMs;
+	stats["create_multimesh_ms"] = this->m_frameStats.multimeshMs;
+	stats["create_collision_ms"] = this->m_frameStats.collisionMs;
+	stats["create_max_tile_ms"] = this->m_frameStats.maxTileMs;
 	stats["nodes_ms"] = this->m_frameStats.nodesMs;
 	stats["origin_ms"] = this->m_frameStats.originMs;
 	stats["tiles_rendered"] = this->m_frameStats.tilesRendered;
@@ -579,9 +671,13 @@ Dictionary Cesium3DTileset::get_frame_stats() const {
 	return stats;
 }
 
-void Cesium3DTileset::count_tile_created(double milliseconds) {
+void Cesium3DTileset::count_tile_created(double milliseconds, double meshMs, double multimeshMs, double collisionMs) {
 	this->m_pendingStats.tilesCreated++;
 	this->m_pendingStats.createMs += milliseconds;
+	this->m_pendingStats.meshMs += meshMs;
+	this->m_pendingStats.multimeshMs += multimeshMs;
+	this->m_pendingStats.collisionMs += collisionMs;
+	this->m_pendingStats.maxTileMs = std::max(this->m_pendingStats.maxTileMs, milliseconds);
 }
 
 void Cesium3DTileset::set_debug_boundig_volumes_func(const Callable& onTileDrawn) {
@@ -594,6 +690,7 @@ bool Cesium3DTileset::is_initial_loading_finished() const
 }
 
 void Cesium3DTileset::free_tile(Cesium3DTile* tileInstance, uint64_t tileHash) {
+	this->m_rayTargetsDirty = true;
 	if (tileInstance == nullptr) {
 		return;
 	}
@@ -630,6 +727,7 @@ void Cesium3DTileset::move_origin(const glm::dvec3& ecefOrigin) {
 		currMesh->apply_position_on_globe(ecefOrigin);
 	}
 	this->m_frameStats.originMs = ms_since(start);
+	this->m_rayTargetsDirty = true;
 }
 
 void Cesium3DTileset::set_for_each_tile_func(const Callable& onTileFunc) {
@@ -654,6 +752,8 @@ void Cesium3DTileset::load_tileset()
 		return;
 	}
 	this->m_shownTiles.clear(); // the old tileset's tiles are gone
+	this->m_rayTargets.clear();
+	this->m_rayTargetsDirty = true;
 	this->m_activeTileset = std::make_unique<Cesium3DTilesSelection::Tileset>(
 		this->create_tileset_externals(),
 		url.utf8().get_data(),
@@ -833,6 +933,10 @@ void Cesium3DTileset::_bind_methods()
 	ClassDB::bind_method(D_METHOD("set_create_physics_meshes", "shouldGenerate"), &Cesium3DTileset::set_create_physics_meshes);
 	ClassDB::bind_method(D_METHOD("get_create_physics_meshes"), &Cesium3DTileset::get_create_physics_meshes);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "create_physics_meshes"), "set_create_physics_meshes", "get_create_physics_meshes");
+	ClassDB::bind_method(D_METHOD("set_build_ray_data", "build"), &Cesium3DTileset::set_build_ray_data);
+	ClassDB::bind_method(D_METHOD("get_build_ray_data"), &Cesium3DTileset::get_build_ray_data);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "build_ray_data"), "set_build_ray_data", "get_build_ray_data");
+	ClassDB::bind_method(D_METHOD("raycast", "from", "to", "exclude"), &Cesium3DTileset::raycast, DEFVAL(Array()));
 
 	ClassDB::bind_method(D_METHOD("set_ignore_khr_materials_unlit", "ignore"), &Cesium3DTileset::set_ignore_khr_materials_unlit);
 	ClassDB::bind_method(D_METHOD("get_ignore_khr_materials_unlit"), &Cesium3DTileset::get_ignore_khr_materials_unlit);

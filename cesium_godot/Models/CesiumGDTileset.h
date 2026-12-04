@@ -17,6 +17,8 @@ using namespace godot;
 #include "Cesium3DTilesSelection/Tileset.h"
 #include <atomic>
 #include <unordered_set>
+#include <memory>
+#include "Utils/TileRayData.h"
 
 
 namespace Cesium3DTilesSelection {
@@ -96,6 +98,14 @@ public:
 	void set_create_physics_meshes(bool shouldCreate);
 
 	bool get_create_physics_meshes() const;
+	/// Build ray-query data for the tile meshes on the load workers, for raycast(). Unlike the physics
+	/// meshes, it costs the main thread nothing when tiles load.
+	void set_build_ray_data(bool build);
+	bool get_build_ray_data() const;
+	/// First hit of the segment from -> to (global coordinates) with the tiles shown now (with ray data),
+	/// skipping the tiles in `exclude`. {position, normal, node (the MeshInstance3D), surface (of node's mesh),
+	/// tile} or {} for no hit.
+	Dictionary raycast(const Vector3& from, const Vector3& to, const Array& exclude);
 
 	void set_ignore_khr_materials_unlit(bool ignore);
 
@@ -140,7 +150,8 @@ public:
 	Dictionary get_frame_stats() const;
 
 	/// Called by GodotPrepareRenderResources (main thread) per created tile.
-	void count_tile_created(double milliseconds);
+	/// Main-thread creation of one tile: total, and its parts (meshes, multimeshes, collision).
+	void count_tile_created(double milliseconds, double meshMs = 0.0, double multimeshMs = 0.0, double collisionMs = 0.0);
 
 	void set_debug_boundig_volumes_func(const Callable& onTileDrawn);
 	
@@ -191,6 +202,20 @@ private:
 	OpaqueTilesetOptions* m_tilesetConfig;
 
 	bool m_createPhysicsMeshes = true;
+	bool m_buildRayData = false;
+	/// The shown tiles with ray data, in tileset space; rebuilt at the first raycast of a frame, or after the
+	/// tiles changed or moved.
+	struct RayTarget {
+		Cesium3DTile* tile = nullptr;
+		uint64_t id = 0;
+		std::shared_ptr<const TileRayData> data;
+		Transform3D toLocal;
+		bool translationOnly = true;
+	};
+	std::vector<RayTarget> m_rayTargets;
+	uint64_t m_rayTargetsFrame = UINT64_MAX;
+	bool m_rayTargetsDirty = true;
+	void update_ray_targets();
 
 	bool m_ignoreKhrMaterialsUnlit = false;
 
@@ -220,6 +245,10 @@ private:
 		double nodesMs = 0.0;
 		double originMs = 0.0;
 		double createMs = 0.0;
+		double meshMs = 0.0;
+		double multimeshMs = 0.0;
+		double collisionMs = 0.0;
+		double maxTileMs = 0.0; // the slowest single tile
 		int64_t tilesRendered = 0;
 		int64_t tilesCreated = 0;
 		int64_t loadQueue = 0;

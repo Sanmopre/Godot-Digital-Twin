@@ -56,6 +56,7 @@ CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources> Go
 		options.cellSize = this->m_tileset->get_instancing_cell_size();
 		options.cache = &this->m_cache;
 		options.collisionFaces = this->m_tileset->get_create_physics_meshes();
+		options.rayData = this->m_tileset->get_build_ray_data();
 		std::unique_ptr<TileBuildData> data = CesiumGDModelLoader::build_tile_data(*model, transform, options);
 		loadResult = data.release();
 	}
@@ -69,18 +70,27 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	}
 	std::unique_ptr<TileBuildData> data(static_cast<TileBuildData*>(pLoadThreadResult));
 	const auto start = std::chrono::steady_clock::now();
+	auto ms_since = [](std::chrono::steady_clock::time_point t) {
+		return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+	};
 	struct Report {
 		Cesium3DTileset* tileset;
 		std::chrono::steady_clock::time_point start;
-		~Report() { tileset->count_tile_created(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()); }
+		double meshMs = 0.0, multimeshMs = 0.0, collisionMs = 0.0;
+		~Report() { tileset->count_tile_created(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), meshMs, multimeshMs, collisionMs); }
 	} report{ this->m_tileset, start };
 
 	auto resources = std::make_unique<TileRenderResources>();
 	TileMaterialOptions materialOptions;
 	materialOptions.ignoreUnlit = this->m_tileset->get_ignore_khr_materials_unlit();
 	materialOptions.waterMaterial = this->m_tileset->get_water_material();
+	auto t = std::chrono::steady_clock::now();
 	std::vector<Ref<ArrayMesh>> meshes = CesiumGDModelLoader::create_tile_meshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
-	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, resources->cacheKeys);
+	report.meshMs = ms_since(t);
+	t = std::chrono::steady_clock::now();
+	std::vector<bool> multimeshShadows;
+	std::vector<Ref<MultiMesh>> multimeshes = CesiumGDModelLoader::create_instanced_multimeshes(*data, materialOptions, this->m_cache, resources->cacheKeys, &multimeshShadows);
+	report.multimeshMs = ms_since(t);
 	if (meshes.empty() && multimeshes.empty()) {
 		for (const std::string& key : resources->cacheKeys) {
 			this->m_cache.release(key);
@@ -112,9 +122,12 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 	// rotation (and scale), so the tile itself has an identity basis.
 	instance->set_original_position(data->anchorEcef);
 
+	instance->set_ray_data(std::move(data->rayData));
 	if (this->m_tileset->get_create_physics_meshes()) {
 		// From the tile mesh only: no collision for instanced content (trees)
+		t = std::chrono::steady_clock::now();
 		instance->generate_tile_collision_from_faces(data->collisionFaces);
+		report.collisionMs = ms_since(t);
 	}
 
 	if (!multimeshes.empty()) {
@@ -122,9 +135,12 @@ void* GodotPrepareRenderResources::prepareInMainThread(Tile& tile, void* pLoadTh
 		Node3D* batches = memnew(Node3D);
 		batches->set_name(Cesium3DTile::INSTANCED_BATCHES_NODE_NAME);
 		instance->add_child(batches);
-		for (const Ref<MultiMesh>& multimesh : multimeshes) {
+		for (size_t i = 0; i < multimeshes.size(); ++i) {
 			MultiMeshInstance3D* batch = memnew(MultiMeshInstance3D);
-			batch->set_multimesh(multimesh);
+			batch->set_multimesh(multimeshes[i]);
+			if (i < multimeshShadows.size() && !multimeshShadows[i]) {
+				batch->set_cast_shadows_setting(GeometryInstance3D::SHADOW_CASTING_SETTING_OFF);
+			}
 			batches->add_child(batch);
 		}
 	}

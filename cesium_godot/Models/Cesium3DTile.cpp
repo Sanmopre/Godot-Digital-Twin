@@ -56,6 +56,9 @@ void Cesium3DTile::add_collision_faces(const PackedVector3Array& faces) {
 	}
 	Ref<ConcavePolygonShape3D> shape;
 	shape.instantiate();
+	// Both sides solid (the faces are wound downwards). Set before the faces: changing it later rebuilds the
+	// shape (its BVH: ~130 ms for 180k triangles) a second time.
+	shape->set_backface_collision_enabled(true);
 	shape->set_faces(faces);
 	CollisionShape3D* shapeNode = memnew(CollisionShape3D);
 	shapeNode->set_shape(shape);
@@ -63,6 +66,27 @@ void Cesium3DTile::add_collision_faces(const PackedVector3Array& faces) {
 	if (Node* owner = this->get_owner()) {
 		shapeNode->set_owner(owner);
 	}
+}
+
+PackedVector3Array Cesium3DTile::get_ray_faces() const {
+	return this->m_rayData ? this->m_rayData->get_faces() : PackedVector3Array();
+}
+
+MeshInstance3D* Cesium3DTile::surface_node(int32_t surface, int32_t& localSurface) {
+	constexpr int32_t SURFACES_PER_MESH = 256; // as CesiumGDModelLoader::create_tile_meshes splits them
+	localSurface = surface % SURFACES_PER_MESH;
+	int32_t extra = surface / SURFACES_PER_MESH;
+	if (surface < 0 || extra == 0) {
+		return this;
+	}
+	for (int32_t i = 0; i < this->get_child_count(); ++i) {
+		MeshInstance3D* child = Object::cast_to<MeshInstance3D>(this->get_child(i));
+		if (child != nullptr && --extra == 0) {
+			return child;
+		}
+	}
+	localSurface = -1;
+	return this;
 }
 
 void Cesium3DTile::add_metadata(const CesiumGltf::Model* model, const CesiumGltf::ExtensionModelExtStructuralMetadata* metadata) {
@@ -171,4 +195,5 @@ void Cesium3DTile::_bind_methods() {
     ClassDB::bind_method(D_METHOD("generate_tile_collision"), &Cesium3DTile::generate_tile_collision);
 	ClassDB::bind_method(D_METHOD("get_structural_metadata"), &Cesium3DTile::get_structural_metadata);
 	ClassDB::bind_method(D_METHOD("get_instanced_batches"), &Cesium3DTile::get_instanced_batches);
+	ClassDB::bind_method(D_METHOD("get_ray_faces"), &Cesium3DTile::get_ray_faces);
 }

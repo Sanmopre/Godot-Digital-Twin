@@ -12,7 +12,7 @@ extends Node
 ## - A ShoreField child keeps the distance to the coast around the camera, for the shore waves.
 ##
 ## Needs the Forward+ or Mobile renderer (compute shaders), a water layer whose UV is metres east/north (spain-tiler)
-## and, for the shore waves, the tileset's physics meshes (`create_physics_meshes`).
+## and, for the shore waves, the tileset's ray data (`build_ray_data`) or physics meshes (`create_physics_meshes`).
 
 @export var tileset: Cesium3DTileset
 ## A water tile is sea when its metadata `osm_id` is this (spain-tiler: sea bodies come from the OSM coastline).

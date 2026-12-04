@@ -16,6 +16,8 @@ using namespace godot;
 #endif
 
 #include <glm/ext/vector_double3.hpp>
+#include "Utils/TileRayData.h"
+#include <memory>
 
 namespace CesiumGltf {
 	class Model;
@@ -53,8 +55,19 @@ public:
 	TypedArray<MultiMeshInstance3D> get_instanced_batches() const;
 
 	static constexpr const char* INSTANCED_BATCHES_NODE_NAME = "InstancedBatches";
+
+	/// Ray-query data of the tile mesh (Cesium3DTileset::build_ray_data), or null.
+	void set_ray_data(std::shared_ptr<const TileRayData> data) { m_rayData = std::move(data); }
+	const std::shared_ptr<const TileRayData>& get_ray_data() const { return m_rayData; }
+	/// The node and surface drawing drawn-surface `surface` (tiles with more than 256 surfaces have extra
+	/// MeshInstance3D children). Returns the tile itself for surface < 0.
+	MeshInstance3D* surface_node(int32_t surface, int32_t& localSurface);
+	/// The tile mesh's triangles from its ray data (as Mesh::get_faces, without reading the mesh back from the
+	/// RenderingServer), or an empty array when the tile has no ray data.
+	PackedVector3Array get_ray_faces() const;
 	
 private:
+	std::shared_ptr<const TileRayData> m_rayData;
 
 	Ref<ConcavePolygonShape3D> create_trimesh_shape_inverse_winding();	
 

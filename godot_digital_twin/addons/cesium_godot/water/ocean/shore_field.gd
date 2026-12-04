@@ -15,8 +15,8 @@ extends Node
 ## Each tile is processed once, in its own east/north frame (cached MeshInstance2D), and placed in the field with a
 ## Transform2D. The field is redrawn when the camera has moved `recenter_distance` from its centre or the coastline
 ## changed. The texture and its frame (`shore_*` uniforms) go to `material`; the frame is re-expressed in engine
-## coordinates every frame, since the floating origin moves. Needs the tileset's physics meshes
-## (`create_physics_meshes`).
+## coordinates every frame, since the floating origin moves. Needs the tileset's ray data (`build_ray_data`,
+## queried with Cesium3DTileset.raycast) or its physics meshes (`create_physics_meshes`).
 
 const JFA_SHADER := preload("shore_jfa.glsl")
 
@@ -253,9 +253,15 @@ func _make_tile(tile: MeshInstance3D) -> _TileCoast:
 	if tile.mesh == null or tile.mesh.get_surface_count() == 0:
 		return tc
 	# The triangles are fetched here; finding their open edges (a few hundred ms for a big tile in GDScript) runs on
-	# a worker thread, on plain data.
+	# a worker thread, on plain data. Tiles with ray data give them without reading the mesh back from the
+	# RenderingServer (Mesh.get_faces: 10-40 ms for a sea tile).
+	var faces := PackedVector3Array()
+	if tile.has_method(&"get_ray_faces"):
+		faces = tile.get_ray_faces()
+	if faces.is_empty():
+		faces = tile.mesh.get_faces()
 	tc.job = {
-		faces = tile.mesh.get_faces(),
+		faces = faces,
 		xf = tile.global_transform,
 		# engine = basis * (ecef - origin): ecef - origin = basis^-1 * engine (small vectors, float32 is enough)
 		inv = georeference.get_tx_ecef_to_engine().basis.inverse(),
@@ -380,6 +386,8 @@ func _probe(tc: _TileCoast, start_us: int) -> void:
 ## Height (along up_e, engine space) of the terrain under `p`, through rivers and lakes; -INF on another sea tile
 ## (open sea); null where nothing is loaded.
 func _terrain_height(space: PhysicsDirectSpaceState3D, query: PhysicsRayQueryParameters3D, p: Vector3, up_e: Vector3) -> Variant:
+	if tileset and tileset.build_ray_data:
+		return _terrain_height_rays(p, up_e)
 	query.from = p + up_e * 300.0
 	query.to = p - up_e * 300.0
 	var exclude: Array[RID] = []
@@ -389,7 +397,7 @@ func _terrain_height(space: PhysicsDirectSpaceState3D, query: PhysicsRayQueryPar
 		if hit.is_empty():
 			if not _warned_no_physics and tileset and not tileset.create_physics_meshes:
 				_warned_no_physics = true
-				push_warning("ShoreField: the tileset has no physics meshes (create_physics_meshes): no shore waves")
+				push_warning("ShoreField: the tileset has neither ray data (build_ray_data) nor physics meshes (create_physics_meshes): no shore waves")
 			return null
 		var tile: MeshInstance3D = null
 		if hit.collider is Node:
@@ -398,6 +406,23 @@ func _terrain_height(space: PhysicsDirectSpaceState3D, query: PhysicsRayQueryPar
 			return -INF  # sea
 		if tile and _is_water_tile(tile):
 			exclude.append(hit.rid)
+			continue
+		return (hit.position as Vector3).dot(up_e)
+	return null
+
+
+## _terrain_height with Cesium3DTileset.raycast (no physics).
+func _terrain_height_rays(p: Vector3, up_e: Vector3) -> Variant:
+	var exclude := []
+	for attempt in 6:
+		var hit: Dictionary = tileset.raycast(p + up_e * 300.0, p - up_e * 300.0, exclude)
+		if hit.is_empty():
+			return null
+		var tile := hit.tile as MeshInstance3D
+		if tile.material_override == material:
+			return -INF  # sea
+		if _is_water_tile(tile):
+			exclude.append(tile)
 			continue
 		return (hit.position as Vector3).dot(up_e)
 	return null

@@ -785,6 +785,9 @@ std::unique_ptr<TileBuildData> CesiumGDModelLoader::build_tile_data(const Cesium
 		bake_primitive(model, *p.primitive, toAnchor * p.transform, data->surfaces, indices);
 	}
 
+	if (options.rayData) {
+		data->rayData = TileRayData::build(data->surfaces);
+	}
 	// Collision triangles of the tile mesh (complete here; instanced content gets no collision)
 	if (options.collisionFaces) {
 		int64_t count = 0;
@@ -1052,7 +1055,7 @@ std::vector<Ref<ArrayMesh>> CesiumGDModelLoader::create_tile_meshes(const TileBu
 	return meshes;
 }
 
-std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys) {
+std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* castShadows) {
 	std::vector<Ref<MultiMesh>> result;
 	if (data.cells.empty()) {
 		return result;
@@ -1106,11 +1109,21 @@ std::vector<Ref<MultiMesh>> CesiumGDModelLoader::create_instanced_multimeshes(co
 		multimesh->set_transform_format(MultiMesh::TRANSFORM_3D);
 		multimesh->set_use_colors(false);
 		multimesh->set_use_custom_data(false);
-		multimesh->set_instance_count(cell.instanceCount);
-		multimesh->set_buffer(cell.transforms);
-		multimesh->set_custom_aabb(cell.aabb);
+		// The mesh before the instances: set after them, it costs ~10x more (0.7 ms per multimesh, on this thread)
 		multimesh->set_mesh(prototypeMeshes[cell.prototype]);
+		multimesh->set_instance_count(cell.instanceCount);
+		// The bounds before the buffer: without them set_buffer computes them over every instance
+		multimesh->set_custom_aabb(cell.aabb);
+		multimesh->set_buffer(cell.transforms);
 		result.push_back(multimesh);
+		if (castShadows != nullptr) {
+			bool casts = false;
+			for (const TileSurfaceData& surface : data.prototypes[cell.prototype].surfaces) {
+				const int32_t m = surface.materialIndex;
+				casts = casts || m < 0 || m >= static_cast<int32_t>(data.materials.size()) || data.materials[m].castShadows;
+			}
+			castShadows->push_back(casts);
+		}
 	}
 	return result;
 }

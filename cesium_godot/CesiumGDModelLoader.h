@@ -20,6 +20,8 @@ class MeshInstance3D;
 
 //Do not trust the compiler to delete this, we'll need it if REAL_T is double
 #include "Utils/CesiumMathUtils.h"
+#include "Utils/TileRayData.h"
+#include <memory>
 #include "CesiumGltf/Model.h"
 #include <CesiumGltfReader/GltfReader.h>
 
@@ -124,6 +126,8 @@ struct TileBuildData {
 	/// the other way), when TileBuildOptions::collisionFaces is set. Built here so the main thread does not
 	/// read the mesh back from the RenderingServer.
 	PackedVector3Array collisionFaces;
+	/// Ray-query data of the tile mesh, when TileBuildOptions::rayData is set.
+	std::shared_ptr<const TileRayData> rayData;
 };
 
 struct TileBuildOptions {
@@ -137,6 +141,8 @@ struct TileBuildOptions {
 	const TileResourceCache* cache = nullptr;
 	/// Also build TileBuildData::collisionFaces.
 	bool collisionFaces = false;
+	/// Also build TileBuildData::rayData.
+	bool rayData = false;
 };
 
 class CesiumGDModelLoader {
@@ -157,7 +163,8 @@ public:
 
 	/// Main thread: one MultiMesh per instance cell, sharing the prototype meshes
 	/// (cached across tiles like the textures and materials).
-	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys);
+	/// castShadows (optional) gets, per multimesh, whether its prototype casts shadows (see TileMaterialData::castShadows).
+	static std::vector<Ref<MultiMesh>> create_instanced_multimeshes(const TileBuildData& data, const TileMaterialOptions& options, TileResourceCache& cache, std::vector<std::string>& acquiredKeys, std::vector<bool>* castShadows = nullptr);
 
 	static glm::dmat4 apply_rtc_center(const CesiumGltf::Model& gltf, const glm::dmat4x4& rootTransform);
 
