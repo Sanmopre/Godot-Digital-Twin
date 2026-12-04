@@ -11,6 +11,7 @@ A Godot 4.7 GDExtension and addon for building digital twins of real places: str
 - **Atmosphere.** Physically based sky, haze over distant terrain, sunsets, twilight and moonlit nights, with automatic exposure.
 - **Celestial clock.** Real sun and moon positions (including the moon phase) and ~9000 real stars for any date and time.
 - **Volumetric clouds.** A cloud layer lit by the sun, moon and sky, drifting with the wind.
+- **Ocean.** FFT wind waves and whitecaps on the sea, waves breaking on the coast, sea state from the wind.
 - **Physics.** Tiles get collision shapes for Godot physics and character interaction.
 
 ## Supported Platforms
@@ -273,6 +274,19 @@ Add a **VolumetricClouds** node next to the `Atmosphere` node and set its `atmos
 | | `accumulation` | 0.8 | Temporal smoothing; 0 = off |
 
 After a camera jump, call `reset_history()` on the node to discard the temporal history.
+
+## Ocean (sea and shore waves)
+
+`addons/cesium_godot/water/ocean/` draws the sea of a [spain-tiler](https://github.com/Sanmopre/spain_tileset_generator) water layer (sea bodies tagged `osm_id = "coastline"` in the tile metadata) with FFT ocean waves and shore waves; rivers and lakes keep the tileset's `water_material`. Needs the Forward+ or Mobile renderer.
+
+Add an **Ocean** node and set its `tileset`, `georeference` and (optionally) `atmosphere`. It:
+
+- gives each sea tile `ocean_material.tres` as it loads;
+- runs a GPU wave generator (`fft/`, from [GodotOceanWaves](https://github.com/2Retr0/GodotOceanWaves) by 2Retr0, MIT, see `fft/LICENSE`): four cascades (1500, 250, 67 and 17 m) of a JONSWAP/TMA spectrum, sampled by the tile UV (metres east/north). The sea triangles are coarse, so the waves shade the surface (normals, foam) instead of moving it. Each cascade fades out where it gets finer than a pixel and becomes surface roughness, so the sea does not sparkle from altitude;
+- sets the sea state from `sea_wind` (m/s: 5 slight, 10 moderate, 15 rough, 20+ very rough; default 12), or the Atmosphere's wind when stronger, which also gives the direction;
+- adds a **ShoreField** that finds the coastline (open edges of the sea tiles; a ray through the terrain just outside tells the coast from a cut between tiles, so it needs `create_physics_meshes`) and turns it, by jump flooding, into the distance to the coast in an 8 km square around the camera. The shader rolls wave fronts towards the coast there, breaks them into foam and ends them in a swash line. Coast next to land that is not loaded yet (out of view) gets its shore waves once it loads.
+
+The ocean material carries the meta `water = true`, for tools that classify surfaces (e.g. terrain height queries).
 
 ## Limitations
 

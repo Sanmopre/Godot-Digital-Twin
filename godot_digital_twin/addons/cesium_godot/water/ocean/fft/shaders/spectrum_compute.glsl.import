@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bat1nhjdmxl18"
+path="res://.godot/imported/spectrum_compute.glsl-3406e94b6b215fd56e37612ff8dde0f6.res"
+
+[deps]
+
+source_file="res://addons/cesium_godot/water/ocean/fft/shaders/spectrum_compute.glsl"
+dest_files=["res://.godot/imported/spectrum_compute.glsl-3406e94b6b215fd56e37612ff8dde0f6.res"]
+
+[params]
+

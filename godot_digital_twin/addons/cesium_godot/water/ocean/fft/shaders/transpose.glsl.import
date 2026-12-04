@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://jnia7mvkepu0"
+path="res://.godot/imported/transpose.glsl-83a4340fb6f1ac6436aafa201b219ecb.res"
+
+[deps]
+
+source_file="res://addons/cesium_godot/water/ocean/fft/shaders/transpose.glsl"
+dest_files=["res://.godot/imported/transpose.glsl-83a4340fb6f1ac6436aafa201b219ecb.res"]
+
+[params]
+

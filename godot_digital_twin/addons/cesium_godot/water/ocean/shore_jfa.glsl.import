@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://3tl862d5ae77"
+path="res://.godot/imported/shore_jfa.glsl-283e7f5f1f7b95d3ef9b15655fc0b94c.res"
+
+[deps]
+
+source_file="res://addons/cesium_godot/water/ocean/shore_jfa.glsl"
+dest_files=["res://.godot/imported/shore_jfa.glsl-283e7f5f1f7b95d3ef9b15655fc0b94c.res"]
+
+[params]
+
