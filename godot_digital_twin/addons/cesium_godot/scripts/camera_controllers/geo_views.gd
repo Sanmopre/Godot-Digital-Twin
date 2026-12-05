@@ -7,11 +7,17 @@ extends Node
 ## scripts moving them (process priority 50) and before CelestialLights (100), Atmosphere
 ## (110) and VolumetricClouds (120) read the engine frame, it:
 ##   1. moves the floating origin to the GeoViewCamera that drives it (if any),
+##   1b. calls `place_on_origin()` on the nodes of the PLACERS group: whatever places nodes
+##      from geodetic or ECEF positions (vehicles...) does it there, once the origin is final
+##      and before cameras attached to those nodes are placed (else they would follow last
+##      frame's position: a lag of one frame, and jitter as frame times vary),
 ##   2. places every GeoViewCamera (anchors before the cameras attached to them),
 ##   3. updates each Cesium3DTileset once with all the cameras that render it, so the tiles
 ##      selected and loaded serve every viewport.
 
 const GROUP := &"geo_cameras"
+## Nodes with a `place_on_origin()` method, called after the origin moved, before the cameras.
+const PLACERS := &"geo_placers"
 
 static var _instance: GeoViews
 static var _warned_origin := false
@@ -55,6 +61,9 @@ static func update(tree: SceneTree) -> void:
 	if drivers > 1 and not _warned_origin:
 		_warned_origin = true
 		push_warning("GeoViews: %d cameras move the floating origin (GeoCamera or GeoViewCamera.drive_origin); keep one." % drivers)
+
+	# 1b. Nodes placed relative to the origin, which cameras may be attached to
+	tree.call_group_flags(SceneTree.GROUP_CALL_DEFAULT, PLACERS, &"place_on_origin")
 
 	# 2. Every GeoViewCamera, anchors first
 	var placed := {}
